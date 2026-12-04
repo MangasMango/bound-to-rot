@@ -54,6 +54,7 @@ class CharacterCreationBaselineTests(unittest.TestCase):
         menu.char_mgr = manager
         menu._char_name = '  Vessel Pilot  '
         menu._char_looks = 'knight'
+        menu._char_cheats = False   # issue #63 creation-time opt-in
         menu.char_name_input = text_input
 
         MenuSystem._do_create(menu)
@@ -96,6 +97,7 @@ class CharCursorSyncTests(unittest.TestCase):
         menu._char_sel_idx = 0
         menu._char_name = ''
         menu._char_looks = 'knight'
+        menu._char_cheats = False   # issue #63 creation-time opt-in
         menu.char_name_input = mock.Mock()
         return menu
 

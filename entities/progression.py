@@ -839,6 +839,13 @@ class Character:
         self.id             = char_id or str(int(_time.time() * 1000))
         self.name           = name
         self.looks          = looks if looks in LOOKS_OPTIONS else 'fighter'
+        # Issue #63: gameplay cheat commands (/god /heal /kill /give
+        # /descend /perk /horde) require per-character opt-in, chosen once
+        # at creation. Read-only diagnostics (/dmg /inv_layout /zoom
+        # /record) stay available for QA. Future hook: achievements must
+        # treat cheats=True as achievement-ineligible, and multiplayer
+        # sessions must ignore the flag entirely (always off).
+        self.cheats: bool   = False
         self.descend: dict  = vessel_baseline_stats(self.looks)
         self.perks: dict    = {}
         self.available_points: int = 0
@@ -869,6 +876,7 @@ class Character:
             'id':             self.id,
             'name':           self.name,
             'looks':          self.looks,
+            'cheats':         self.cheats,
             'descend':        self.descend,
             'perks':          self.perks,
             'available_points': self.available_points,
@@ -910,6 +918,9 @@ class Character:
         c.level = max(1, min(int(MAX_LEVEL), level))
         c.xp = max(0, xp)
         c.stash = d['stash']
+        # cheats rides outside the required set (issue #63): saves written
+        # before the flag existed load as cheats-off instead of failing.
+        c.cheats = bool(d.get('cheats', False))
         remap_legacy_card_ids(c.inventory, c.stash)
         return c
 
@@ -968,10 +979,12 @@ class CharacterManager:
             self.save()
         return newly
 
-    def create(self, name: str, looks: str = 'fighter') -> Character:
+    def create(self, name: str, looks: str = 'fighter',
+               cheats: bool = False) -> Character:
         """Create a level-1 character. Vessels grant passives only - all
         attribute points come from level-ups (issue #31)."""
         c = Character(name=name, looks=looks)
+        c.cheats = bool(cheats)
         c.descend = vessel_baseline_stats(c.looks)
         c.available_points = 0
         c._save_cb = self.save
