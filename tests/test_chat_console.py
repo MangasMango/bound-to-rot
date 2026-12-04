@@ -26,6 +26,7 @@ Covers:
 """
 
 import time as _time_module
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -48,6 +49,10 @@ def _game():
     game._chat_open = False
     game._chat_buf = ''
     game._chat_log = []
+    # issue #63 gate reads self.char.cheats - default harness char has the
+    # opt-in OFF, matching a fresh character
+    game.char_mgr = SimpleNamespace(
+        active=SimpleNamespace(cheats=False))
     return game
 
 
@@ -75,6 +80,7 @@ def test_lines_disappear_after_the_fade_window():
 def test_exec_console_appends_birth_dated_triples():
     game = _game()
     game._god_mode = False
+    game.char_mgr.active.cheats = True   # /god is gated (issue #63)
     with mock.patch.object(py_time_module(), 'perf_counter',
                            return_value=42.0):
         game._exec_console('god')
@@ -88,6 +94,7 @@ def test_chat_log_retention_cap():
     """The fade needs a longer tail than the old cap of 20."""
     game = _game()
     game._god_mode = False
+    game.char_mgr.active.cheats = True   # /god is gated (issue #63)
     for _ in range(CHAT_LOG_CAP + 5):
         game._exec_console('god')
     assert len(game._chat_log) == CHAT_LOG_CAP
@@ -133,6 +140,7 @@ def _submitting_game():
     """Game stripped to what _chat_submit touches."""
     game = _game()
     game._god_mode = False
+    game.char_mgr.active.cheats = True   # /god is gated (issue #63)
     return game
 
 

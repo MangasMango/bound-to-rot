@@ -455,6 +455,7 @@ class MenuSystem:
         self.char_name_input = _TextInput(20)   # character-creation name field
         self._char_name       = ''
         self._char_looks      = 'knight'
+        self._char_cheats     = False   # issue #63: per-character opt-in
         self._char_sel_idx    = 0    # keyboard nav index for character select
         self._settings_tab    = 0    # 0=audio 1=graphics 2=controls
         self._paused_sel_idx = 0    # D2-style keyboard nav in pause menu
@@ -486,6 +487,7 @@ class MenuSystem:
         self._ck_tab   = _KeyEdge()
         self._ck_enter = _KeyEdge()
         self._ck_esc   = _KeyEdge()
+        self._ck_cheats = _KeyEdge()   # KEY_C toggles the cheats checkbox
 
         # Settings toast notification
         self._settings_toast_timer = 0.0
@@ -1119,6 +1121,8 @@ class MenuSystem:
         if self._ck_tab.pressed(rl.KEY_TAB):
             self._char_looks = avail[(li + 1) % len(avail)]
 
+        if self._ck_cheats.pressed(rl.KEY_C):
+            self._char_cheats = not self._char_cheats
         if self._ck_enter.pressed(rl.KEY_ENTER) and self._char_name.strip():
             self._do_create()
         if self._ck_esc.pressed(rl.KEY_ESCAPE):
@@ -1197,6 +1201,22 @@ class MenuSystem:
         fonts.draw(self._char_name + cursor, int(lx + 10), int(ly + 6), 22,
                    rl.WHITE)
         ly += 52
+
+        # ── Cheats opt-in (issue #63) ──────────────────────────────────
+        cb = rl.Rectangle(lx, ly, 22, 22)
+        if _hov(cb) and _click(cb):
+            self._char_cheats = not self._char_cheats
+        rl.draw_rectangle_rec(cb, _c(0x11, 0x11, 0x11, 220))
+        rl.draw_rectangle_lines_ex(cb, 1, gui_kit.GOLD if self._char_cheats
+                                   else gui_kit.MUTED)
+        if self._char_cheats:
+            fonts.draw('X', int(cb.x + 6), int(cb.y + 2), 16, gui_kit.GOLD)
+        fonts.draw('Cheats', int(cb.x + cb.width + 10), int(cb.y + 3), 14,
+                   rl.WHITE if self._char_cheats else gui_kit.MUTED)
+        hint_x = cb.x + cb.width + 10 + fonts.measure('Cheats', 14) + 12
+        fonts.draw('debug commands (/god /give ...) - C to toggle',
+                   int(hint_x), int(cb.y + 4), 11, gui_kit.MUTED)
+        ly += 34
 
         # selected vessel flavour text fills the rest of the left page
         sel_un = VESSEL_UNLOCKS.get(self._char_looks, {})
@@ -1380,8 +1400,10 @@ class MenuSystem:
         if self._char_looks in WIP_VESSELS \
                 or not self.char_mgr.is_vessel_unlocked(self._char_looks):
             return
-        self.char_mgr.create(name=name, looks=self._char_looks)
+        self.char_mgr.create(name=name, looks=self._char_looks,
+                             cheats=self._char_cheats)
         self._char_name = ''
+        self._char_cheats = False   # next creation starts from the safe default
         self.char_name_input.clear()
         self.state = 'characters'
         # the swallowed-transition case: _last_state catches up to

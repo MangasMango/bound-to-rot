@@ -23,6 +23,7 @@ console lever only overrides per anima ('horde 0' restores the default,
 """
 
 import unittest
+from types import SimpleNamespace
 
 from core.game import HORDE_DEFAULT_MULT, STATE_HUB, STATE_PLAYING, Game
 
@@ -32,6 +33,9 @@ def _game(state=STATE_PLAYING, anima=True):
     game.state = state
     game._chat_log = []
     game._anima = {} if anima else None
+    # /horde is a gated cheat (issue #63) - these tests exercise the horde
+    # mechanics themselves, so the harness character opts in
+    game.char_mgr = SimpleNamespace(active=SimpleNamespace(cheats=True))
     return game
 
 

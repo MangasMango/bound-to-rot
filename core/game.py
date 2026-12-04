@@ -191,6 +191,13 @@ CLICK_MARKER_RADIUS = 0.03   # marker size as fraction of tile size (increase to
 
 # ── Angel form (R) ────────────────────────────────────────────────────
 ANGEL_METER_MAX      = 100.0
+
+# Issue #63: console commands that grant gameplay advantages. Gated on
+# the per-character `cheats` opt-in (chosen at creation); everything else
+# in the console (diagnostics, camera, post FX, weather, recording, chat)
+# stays available. Multiplayer must ignore the opt-in when it exists.
+CHEAT_COMMANDS       = frozenset(
+    ('god', 'heal', 'kill', 'give', 'descend', 'perk', 'horde'))
 ANGEL_METER_PER_KILL = 4.0     # base meter per kill
 ANGEL_STREAK_WINDOW  = 4.0     # s between kills to keep the streak alive
 ANGEL_METER_PER_CAST = 6.0     # meter per ability cast
@@ -3270,6 +3277,18 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         command = parts[0]
         in_raid = self.state == STATE_PLAYING
         output  = ''
+
+        # Issue #63: gameplay cheats need per-character opt-in, chosen once
+        # at character creation. The gate is checked BEFORE any branch so
+        # gated commands never touch state, even outside raids. Read-only
+        # diagnostics (/dmg /inv_layout /zoom /record /help /weather /pp)
+        # stay ungated - they are QA tools, not advantages. Future hook:
+        # multiplayer sessions must treat every char as cheats-off.
+        if command in CHEAT_COMMANDS and not self.char.cheats:
+            output = ('Cheats are disabled for this character '
+                      '(chosen at character creation)')
+            self._chat_log.append((f'> {raw}', output, time.perf_counter()))
+            return
 
         # NOTE: chat input arrives WITH its /-prefix (kept in the echo);
         # program-level callers pass bare command words. Both parse.
