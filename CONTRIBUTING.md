@@ -63,7 +63,10 @@ Rules:
 - Keep it going forward: legacy commits predate the convention and are exempt
   from the CI check, which only validates new commits.
 
-CI rejects commits that don't start with a valid type and colon.
+CI rejects commits that don't follow the convention. The check runs
+[commitlint](https://commitlint.js.org/) with the default
+`@commitlint/config-conventional` ruleset (issue #80) - a superset of the
+type list above. Lint locally before pushing: `npx commitlint --from HEAD~1`.
 
 ### Do not make formatting or "cleanup" PRs.
 Yes, there are occurrences of trailing spaces, extra newlines, empty indents,
