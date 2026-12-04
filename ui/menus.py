@@ -401,6 +401,19 @@ def _text_shadow(text: str, x: int, y: int, size: int, color):
     fonts.draw(text, x, y, size, color)
 
 
+def _game_version() -> str:
+    """Game version from pyproject.toml (issue #44) - replaces the stale
+    hardcoded 'v0.1.0' readout. Empty string on any failure so menus
+    never crash over a missing file."""
+    try:
+        import tomllib
+        with open('pyproject.toml', 'rb') as fh:
+            data = tomllib.load(fh)
+        return 'v' + str(data['project']['version'])
+    except Exception:
+        return ''
+
+
 def _wrap_text(text: str, size: int, max_width: int) -> list:
     """Wrap text to fit max_width pixels at the given font size."""
     words = text.split()
@@ -733,8 +746,22 @@ class MenuSystem:
                 rl.Vector2(0, 0), 0.0, rl.WHITE)
             logo_bottom = ly + lh
 
-        # Decorative divider under the logo
-        divider_y = (logo_bottom if logo_bottom > 0 else left.y + 90) + 16
+        # Text under the logo (issue #44): studio tagline + game version,
+        # echoing the splash's "MangasMango Studios" credit line.
+        tag = 'MangasMango Studios'
+        tag_y = (logo_bottom if logo_bottom > 0 else left.y + 90) + 10
+        fonts.draw(tag, int(left.x + (left.width
+                                     - fonts.measure(tag, 15)) / 2),
+                   tag_y, 15, gui_kit.MUTED)
+        version = _game_version()
+        if version:
+            fonts.draw(version, int(left.x + (left.width
+                                              - fonts.measure(version, 12))
+                                              / 2), tag_y + 20, 12,
+                       gui_kit.MUTED)
+
+        # Decorative divider under the logo block
+        divider_y = tag_y + 40
         _divider(left.x + 50, divider_y, left.width - 100,
                  color=gui_kit.MUTED)
 
@@ -794,10 +821,11 @@ class MenuSystem:
                 elif _ == 'play':
                     self.state = 'play'
 
-        version = 'v0.1.0'
-        fonts.draw(version, int(right.x + right.width
-                                - fonts.measure(version, 15) - 10),
-                   int(right.y + right.height - 26), 15, gui_kit.MUTED)
+        version = _game_version()
+        if version:
+            fonts.draw(version, int(right.x + right.width
+                                    - fonts.measure(version, 15) - 10),
+                       int(right.y + right.height - 26), 15, gui_kit.MUTED)
 
         if self._confirm_quit:
             self._draw_quit_confirm(cw, ch)
@@ -1331,7 +1359,10 @@ class MenuSystem:
          ('Spaghetti Western Guitar Stab by SpringySpringo (CC BY 3.0)',
           'All other tracks by Lobo Loco - Tunnel Games (CC BY 4.0)')),
         ('Hit VFX',
-         ('Hit Animation 2 + Blood/Hit bursts by Sinestesia (CC0 1.0)')),
+         # NOTE the trailing comma: without it the parens are grouping,
+         # lines becomes a STRING, and the section loop renders the text
+         # one character per line (a live-site bug, caught 2026-12).
+         ('Hit Animation 2 + Blood/Hit bursts by Sinestesia (CC0 1.0)',)),
         ('Characters',
          ('Skeleton rendered from the Flare game (CC BY-SA 3.0)',
           'Knight, slime and zombie_licker made in-house')),
@@ -1351,20 +1382,35 @@ class MenuSystem:
         note = ('Game assets keep their original licences; the code is GPL. '
                 'Full file-level attributions live in credits/SOURCES.txt.')
         fy = left.y + 84
-        for line in _wrap_text(note, 14, int(left.width - 48)):
-            fonts.draw(line, lx, fy, 14, gui_kit.MUTED)
-            fy += 18
+        # content size matches the Settings page's value rows (issue owner:
+        # credits text was too small next to its neighbours)
+        for line in _wrap_text(note, 16, int(left.width - 48)):
+            fonts.draw(line, lx, fy, 16, gui_kit.MUTED)
+            fy += 22
 
         back_r = rl.Rectangle(lx, left.y + left.height - 52, 120, 40)
         if _btn(back_r, '< Back', 20, wood=True):
             self.state = self._prev
 
-        # Right page: scrollable attribution sections
+        # Right page: scrollable attribution sections - same sizes as the
+        # Settings page: section headers 24, content lines 16. Long lines
+        # wrap at the page width (Sancreek is a display font - a 59-char
+        # line can exceed the page even at 16px).
         pad = 16
         px = right.x + pad
         pw_ = right.width - 2 * pad
-        total_h = sum(34 + 18 * len(lines) + 10
-                      for _t, lines in self.CREDITS_SECTIONS)
+        TITLE_H, LINE_H, GAP = 36, 21, 14
+        rows = []   # (text, size, is_title) - drives BOTH the bar math and
+        for title, lines in self.CREDITS_SECTIONS:
+            rows.append((title, 24, True))
+            for line in lines:
+                wrapped = _wrap_text(line, 16, int(pw_ - 10)) or [line]
+                for w_ in wrapped:
+                    rows.append((w_, 16, False))
+        rows.append((None, 0, True))   # trailing gap keeps the bar honest
+        total_h = (TITLE_H * sum(1 for t, _s, ti in rows if ti)
+                   + LINE_H * sum(1 for t, _s, ti in rows if not ti and t)
+                   + GAP)
         view_h = right.height - 28
         self._credits_scroll = max(
             0, min(self._credits_scroll, max(0, total_h - view_h)))
@@ -1376,21 +1422,24 @@ class MenuSystem:
         rl.begin_scissor_mode(int(right.x), int(right.y),
                               int(right.width), int(view_h))
         cy = right.y + 14 - self._credits_scroll
-        for title, lines in self.CREDITS_SECTIONS:
-            fonts.draw(title, px, cy, 17, gui_kit.GOLD)
-            cy += 24
-            for line in lines:
-                fonts.draw(line, px + 10, cy, 13, rl.WHITE)
-                cy += 17
-            cy += 10
+        for text, size, is_title in rows:
+            if text is None:
+                cy += GAP
+                continue
+            fonts.draw(text, px, cy, size,
+                       gui_kit.GOLD if is_title else rl.WHITE)
+            cy += TITLE_H if is_title else LINE_H
         rl.end_scissor_mode()
 
         if total_h > view_h:
             bar_x = right.x + right.width - 6
             bar_h = max(40, int(view_h * view_h / total_h))
-            bar_y = right.y + int((view_h - bar_h)
-                                  * self._credits_scroll
-                                  / max(1, total_h - view_h))
+            # board_page rects are floats - int() the bar origin or
+            # draw_rectangle raises TypeError (the crash that hid the
+            # credits screen from every real launch, issue #66)
+            bar_y = int(right.y + (view_h - bar_h)
+                        * self._credits_scroll
+                        / max(1, total_h - view_h))
             rl.draw_rectangle(int(bar_x), bar_y, 4, bar_h, gui_kit.MUTED)
 
     def _do_create(self):

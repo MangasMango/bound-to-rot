@@ -48,6 +48,22 @@ Cutting a release is automated: label the PR `release`, merge, review the
 draft that appears under Releases, hit Publish. Details and the manual
 fallback live in [RELEASE.md](RELEASE.md).
 
+## Running with uv
+
+The easiest way to run the game is with [uv](https://docs.astral.sh/uv/) - it resolves the locked dependency set and launches in one step (issue #43):
+
+```bash
+# 1) install uv (or: pip install uv)
+curl -LsSf https://astral.sh/uv/install.sh | sh        # Linux / macOS
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"   # Windows
+
+# 2) from the project directory - resolve + install dependencies, then run
+uv sync
+uv run main.py
+```
+
+Tests use the same environment: `uv run pytest tests/ -q`
+
 ## Building
 
 If you'd rather compile on your own, follow these instructions.
