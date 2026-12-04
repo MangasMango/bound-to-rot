@@ -475,6 +475,7 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         # HUD action-bar flash timers (skill casts, potion drink, attack, move)
         self._hud_flash = {}
         self._hud_action_rects = {}
+        self._hud_tooltip_rects = []     # issue #102 hover tooltips
 
         # Stats
         self.stats     = create_stats()
