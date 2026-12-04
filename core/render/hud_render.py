@@ -41,6 +41,7 @@ from entities.progression import compute_derived_stats
 from entities.descend import compute_perk_bonuses
 from entities.zombies import DETECT_RANGE, enemy_display_name
 from systems import flasks, gems
+from systems import hud_tooltips
 from systems import itemgen
 from systems.chat import (CHAT_BOX_ALPHA, CHAT_CLOSED_LINES,
                           CHAT_INPUT_PX, CHAT_OPEN_LINES, CHAT_MARGIN,
@@ -636,6 +637,13 @@ class HudRenderMixin:
         def scale_font(n): return max(12, int(n * hud_scale))
         ui  = self._ui
 
+        # HUD hover tooltips (issue #102): each element appends
+        # (rect, kind) as it draws; the panel resolves + draws at the end
+        # of this pass (content layer: systems/hud_tooltips.py).
+        self._hud_tooltip_rects = []
+        def _tip(rect, kind):
+            self._hud_tooltip_rects.append((rect, kind))
+
         self._draw_anima_hud(cw, ch, scale_font)
 
         # Area name - top center
@@ -680,6 +688,8 @@ class HudRenderMixin:
                        rl.Color(120, 220, 120, 255))
         # the XP bar itself now lives under the action bar (ARPG placement,
         # see the bottom block).
+        _tip(rl.Rectangle(float(ci_x), float(ci_y),
+                          float(scale_px(110)), float(scale_px(56))), 'char')
 
         # ── buff / debuff indicators (top-left below character info) ───
         buff_y = ci_y + scale_px(96)
@@ -939,6 +949,8 @@ class HudRenderMixin:
         _draw_orb(hx, orb_top, ORB, hp_pct, 'orb_fill0', 200, 30, 30,
                   label=f"Life : {int(self.stats['health'])} / {int(self.stats['max_health'])}")
 
+        _tip(rl.Rectangle(float(hx), float(orb_top), float(ORB), float(ORB)),
+             'life')
         # 2b) right side: the revolver cylinder orb - one of the six
         #     bullet-count icons orb_mag_0..6 shows the rounds left, on the
         #     same ornate backdrop with the mirrored angel statue.
@@ -977,6 +989,8 @@ class HudRenderMixin:
                     rl.Rectangle(0, 0, float(mag_t.width), float(mag_t.height)),
                     rl.Rectangle(float(mag_x), float(orb_top), float(ORB), float(ORB)),
                     rl.Vector2(0, 0), 0.0, rl.WHITE)
+        _tip(rl.Rectangle(float(mag_x), float(orb_top), float(ORB), float(ORB)),
+             'ammo')
         # mirrored angel statue pinned to the container's right edge -
         # its arm overlays the ring, exactly like the left statue does
         # on the Life orb. +20 screen px nudges it toward the screen edge.
@@ -1076,6 +1090,8 @@ class HudRenderMixin:
                     rl.Vector2(0, 0), 0.0, col)
             else:
                 rl.draw_rectangle(sx0, int(seg_iy), seg_w, int(seg_ih), col)
+        _tip(rl.Rectangle(float(lp_x), float(row_top),
+                          float(left_w), float(icon_h)), 'rot')
 
         gbt = _tex('button0')
         for i, icn in enumerate(('player', 'help', 'magic')):
@@ -1189,6 +1205,7 @@ class HudRenderMixin:
                         rl.Vector2(float(mxp), float(myp)), srect)):
                 self._use_gem_ability(key)
             act_rects[key] = srect
+            _tip(srect, key)
             self._draw_hud_flash(key, sx + asz / 2, a_y, float(asz))
 
         # R - the reload slot (issue #45): a dedicated belt slot with the
@@ -1236,6 +1253,7 @@ class HudRenderMixin:
             if 0 < self._ammo < self._ammo_max and self._reload_t <= 0:
                 self._start_reload()
         act_rects['R'] = rrect
+        _tip(rrect, 'R')
         self._draw_hud_flash('R', r_x + asz / 2, a_y, float(asz))
 
         # T - the equipped flask (health/mana abilities, click or T to drink);
@@ -1290,6 +1308,7 @@ class HudRenderMixin:
                     rl.Vector2(float(mxp), float(myp)), frect)):
             self._use_flask()
         act_rects['T'] = frect
+        _tip(frect, 'T')
         self._draw_hud_flash('T', fl_x + asz / 2, fl_y, float(asz))
 
         # 5) right cluster: framed box with attack / move only (the mockup's
@@ -1325,6 +1344,7 @@ class HudRenderMixin:
                 else:
                     self._hud_click_move(mxp, myp)
             act_rects[act] = brect
+            _tip(brect, act)
             self._draw_hud_flash(act, bx + bpx(48), by, float(bpx(96)))
 
         # 6) section dividers (outermost two mirror the orb gaps)
@@ -1399,6 +1419,54 @@ class HudRenderMixin:
             self.iso.draw_minimap(self.map, self.px, self.py, mm_ents, cw, ch,
                                   mm_size=mm_size, cell=mm_cell,
                                   mx=mm_x, my=mm_y)
+
+        # ── HUD hover tooltip (issue #102): ONE panel for the topmost
+        # element under the cursor. Suppressed while the chat console is
+        # open or the modal DESCEND panel is up. Content layer:
+        # systems/hud_tooltips.py (pure builders, no raylib).
+        if (not getattr(self, '_chat_open', False)
+                and not getattr(self, '_char_stats_open', False)):
+            mx, my = rl.get_mouse_x(), rl.get_mouse_y()
+            for rect, kind in self._hud_tooltip_rects:
+                if (rect.x <= mx < rect.x + rect.width
+                        and rect.y <= my < rect.y + rect.height):
+                    built = hud_tooltips.build(kind, self)
+                    if built:
+                        title, lines = built
+                        self._draw_hover_tooltip_panel(
+                            title, lines, mx, my, scale_px, scale_font, cw, ch)
+                    break
+
+    def _draw_hover_tooltip_panel(self, title, lines, mx, my,
+                                  scale_px, scale_font, cw, ch):
+        """Dark panel with a gold title, anchored to the cursor,
+        clamped to the screen. Scaled by hud_scale through the closures
+        the caller passes in."""
+        tfs = scale_font(15)
+        fs = scale_font(13)
+        pad = scale_px(8)
+        line_h = fs + scale_px(4)
+        body_w = max((fonts.measure(line, fs) for line in lines), default=0)
+        inner_w = int(max(fonts.measure(title, tfs), body_w) + 2 * pad)
+        h = int(2 * pad + tfs + scale_px(6) + line_h * len(lines))
+        x = mx + scale_px(18)
+        y = my + scale_px(22)
+        x = max(scale_px(2), min(x, cw - inner_w - scale_px(4)))
+        y = max(scale_px(2), min(y, ch - h - scale_px(4)))
+        rl.draw_rectangle(int(x), int(y), inner_w, h,
+                          rl.Color(12, 10, 8, 235))
+        # NOTE: draw_rectangle_lines (4-arg), never the _ex variant - the
+        # headless test harness patches only the fixed-arg form.
+        rl.draw_rectangle_lines(int(x), int(y), inner_w, h,
+                                rl.Color(212, 175, 55, 220))
+        fonts.draw(title, int(x + pad), int(y + pad), tfs,
+                   rl.Color(255, 215, 120, 255))
+        ly = y + pad + tfs + scale_px(6)
+        for line in lines:
+            fonts.draw(line, int(x + pad), int(ly), fs,
+                       rl.Color(200, 195, 185, 255))
+            ly += line_h
+
     def _draw_end_screen(self, cw, ch):
         """EXTRACTION end screen only - the death scene is retired (issue
         #48): death goes straight to the hub with a HUD notice instead."""

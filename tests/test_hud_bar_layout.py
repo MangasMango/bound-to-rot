@@ -96,6 +96,10 @@ def _draw_bar(monkeypatch):
     game = _game_stub()
     _install_headless_drawing(monkeypatch)
     from core.render.hud_render import HudRenderMixin
+    # issue #102: the SimpleNamespace stub needs the mixin's tooltip panel
+    # method bound (the hover resolve reaches it whenever a rect matches)
+    game._draw_hover_tooltip_panel = lambda *a, **k: \
+        HudRenderMixin._draw_hover_tooltip_panel(game, *a, **k)
     HudRenderMixin._draw_hud(game, 1280, 720)
     return game
 
