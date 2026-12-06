@@ -83,7 +83,11 @@ ZONE_MODS = {
 
 
 def zone_for_depth(depth: int) -> dict:
-    """Return the fracture-zone dict (biome + modifiers) for a depth."""
+    """Return the fracture-zone dict (biome + modifiers) for a depth.
+
+    Delve parity (owner ruling 2026-12-04): city bands carry a `city`
+    tier (0/1/2) at the Delve breakpoints; city rows force a major boss
+    on the band's first row."""
     biome = biome_for_depth(depth)
     mods = dict(ZONE_MODS.get(biome['name'], {}))
     # Zone modifier variation: depth hash picks a deterministic extra twist.
@@ -91,7 +95,8 @@ def zone_for_depth(depth: int) -> dict:
     if rng.random() < 0.35:
         mods['evasion_swap'] = True
     return {'name': biome['name'], 'color': biome['color'],
-            'accent': biome['accent'], 'mods': mods}
+            'accent': biome['accent'], 'mods': mods,
+            'city': city_tier_at_depth(depth)}
 
 NODE_COLORS = {
     'start':      (255, 255, 255),
@@ -125,14 +130,79 @@ NODE_ICONS = {
 CHART_COL_SPACING = 300.0   # px per 1.0 of the 0-1 row column axis
 CHART_ROW_SPACING = 46.0    # px per depth row (depth 1 sits at y = 0)
 
-# ── orthogonal grid topology (BLUEPRINT §26, owner ruling 2026-10-07) ──
-# Rows generate CHART_LANES nodes on fixed lane columns; a child ALWAYS
-# inherits its parent's column, so every edge is vertical (down a lane) or
-# horizontal (sideways in a row) - never diagonal.
+# ── Delve-parity grid topology (owner ruling 2026-12-04, issues #47+#49,
+# .ai/POE_DELVE_ALGORITHM_1TO1_PLAN.md) ─────────────────────────────────
+# The chart is a CARDINAL GRID of cells (PoE Delve's DelveGrid dat model:
+# path tiles ─ │ ┌ ┐ └ ┘ between node cells). Nodes carry an integer grid
+# x (`gx`); depth rows are the grid y. col == gx / CHART_LANES keeps the
+# old 0-1 column axis valid, so px mapping is unchanged. Paths bend:
+# parent -> (parent gx, child row) -> child, one L per row-step, and every
+# claimed cell is booked in graph['path_cells'] so paths can never overlap
+# or cross. The spine NEVER dies (issue #47): heads always extend - no
+# dead-end pruning, no lane starvation.
 CHART_LANES = 4
-LANE_COLS = tuple((i + 0.5) / CHART_LANES for i in range(CHART_LANES))
-LATERAL_EDGE_CHANCE = 0.70   # in-row adjacency for NEW rows; row 1 and
-                             # recycled rows are always fully linked
+GX_SCALE = CHART_LANES          # col = gx / GX_SCALE
+LANE_COLS = tuple(i / GX_SCALE for i in range(GX_SCALE))
+CELL_X = CHART_COL_SPACING / GX_SCALE   # px per grid x step (= 75)
+LATERAL_EDGE_CHANCE = 0.70   # rolled laterals; the degree repair adds
+                             # more only where a node would sit at degree 2
+
+# Spine-walker knobs (Delve feel): the frontier oscillates 3..5 heads via
+# junction splits and rejoining confluences. Node degree ends up 1 (fresh
+# frontier tips), 3 (junction / confluence / lateralled interior), or 4
+# (rare double-lateral) - Delve's "1, 3, or 4 paths, never 2" rule.
+SPINE_MIN_HEADS = 3
+SPINE_MAX_HEADS = 5
+SPLIT_CHANCE = 0.45
+MERGE_CHANCE = 0.30
+TOPO_COOLDOWN = 2            # rows between splits/merges
+SPREAD_HALF_WIDTH = 4        # the mine stays in a band around the
+                             # entrance column - Delve's chart never
+                             # marches off-screen (issue #47 follow-up)
+POCKET_CHANCE = 0.30         # per-row side pocket (Delve hidden-pocket feel)
+POCKET_MAX_EXTRA = 2         # pocket nodes beyond the frontier width
+
+# Delve city bands (owner ruling 2026-12-04): biome rotation gains city
+# tiers at the Delve breakpoints (first city >=50, second >=90, third
+# >=130), repeating every CITY_PERIOD_AFTER rows afterwards.
+CITY_MIN_DEPTH = 50
+CITY_BREAKPOINTS = (50, 90, 130)
+CITY_PERIOD_AFTER = 80
+CITY_BAND_WIDTH = 12
+
+
+def city_tier_at_depth(depth: int):
+    """City tier 0/1/2 when depth sits inside a city band, else None.
+
+    Delve breakpoints: Vaal Outpost >=50, Abyssal City >=90, Primeval
+    Ruins >=130 (boss minimums); after the third breakpoint a city band
+    recurs every CITY_PERIOD_AFTER rows, cycling the tiers."""
+    depth = max(1, int(depth))
+    for tier, start in enumerate(CITY_BREAKPOINTS):
+        if start <= depth < start + CITY_BAND_WIDTH:
+            return tier
+    d = CITY_BREAKPOINTS[-1] + CITY_PERIOD_AFTER
+    tier_cycle = len(CITY_BREAKPOINTS)
+    while d <= depth:
+        if d <= depth < d + CITY_BAND_WIDTH:
+            return tier_cycle % 3
+        d += CITY_PERIOD_AFTER
+        tier_cycle += 1
+    return None
+
+
+def city_band_starts(depth: int):
+    """The start depth of the city band containing `depth`, or None."""
+    depth = max(1, int(depth))
+    for start in CITY_BREAKPOINTS:
+        if start <= depth < start + CITY_BAND_WIDTH:
+            return start
+    d = CITY_BREAKPOINTS[-1] + CITY_PERIOD_AFTER
+    while d <= depth:
+        if d <= depth < d + CITY_BAND_WIDTH:
+            return d
+        d += CITY_PERIOD_AFTER
+    return None
 
 
 def node_pos(depth: int, col: float) -> tuple:
@@ -286,10 +356,14 @@ def _pick_node_type(rng, allow_boss=False):
 
 
 def _make_node(rng, depth, col, is_start=False, allow_boss=False,
-               force_type=None, allow_dead=True):
+               force_type=None, allow_dead=False, gx=None):
+    """Create a chart node. Delve parity: nodes live on the grid
+    (`gx` integer, col == gx / GX_SCALE) and dead ends are gone - the
+    spine never dies (issue #47); `allow_dead` survives only for the
+    legacy supply path and is never rolled by the walker."""
     nid = _next_id()
     if is_start:
-        return {
+        node = {
             'id': nid, 'depth': depth, 'col': col,
             'type': 'start',
             'label': 'Anima Entrance',
@@ -300,13 +374,19 @@ def _make_node(rng, depth, col, is_start=False, allow_boss=False,
             'dead_end': False,
             'rewards': [],
         }
+        if gx is not None:
+            node['gx'] = gx
+        return node
     if force_type == 'checkpoint':
         nt, lb, lt = NODE_DEFS_CHECKPOINT[0]
+    elif force_type == 'boss':
+        nt, lb, lt = NODE_DEFS_BOSS[0]
     else:
         nt, lb, lt = _pick_node_type(rng, allow_boss=allow_boss)
     is_dead = allow_dead and rng.random() < 0.18 and force_type != 'checkpoint'
+    node = None
     if is_dead:
-        return {
+        node = {
             'id': nid, 'depth': depth, 'col': col,
             'type': 'dead_end',
             'label': 'Dead End',
@@ -317,9 +397,12 @@ def _make_node(rng, depth, col, is_start=False, allow_boss=False,
             'dead_end': True,
             'rewards': [],
         }
+        if gx is not None:
+            node['gx'] = gx
+        return node
     rewards = _roll_rewards(rng, nt)
     rlabel = _reward_label(rewards)
-    return {
+    node = {
         'id': nid, 'depth': depth, 'col': col,
         'type': nt,
         'label': rlabel,
@@ -330,20 +413,26 @@ def _make_node(rng, depth, col, is_start=False, allow_boss=False,
         'dead_end': False,
         'rewards': rewards,
     }
+    if gx is not None:
+        node['gx'] = gx
+    return node
 
 
 def init_anima(seed: int = 0, current_depth: int = 1) -> dict:
     rng = random.Random(seed + current_depth * 7919)
     graph = {'nodes': {}, 'edges': [], 'max_depth': 1,
-             'start_node_id': None, 'current_node_id': None}
+             'start_node_id': None, 'current_node_id': None,
+             'edge_paths': {}, 'path_cells': [],
+             'heads': [], 'topo_cd': 0}
 
-    # Depth 1: exactly CHART_LANES nodes on the fixed lane columns. Row 1
-    # is ALWAYS fully alive and fully linked sideways - its lanes have no
-    # up-edges, so discovery depends entirely on the lateral chain (a dead
-    # end here would orphan the whole lane below it).
+    # Row 1: CHART_LANES nodes on integer grid columns gx = 0..3 (col =
+    # gx / GX_SCALE). Row 1 is ALWAYS fully alive and fully linked
+    # sideways - its lanes have no up-edges, so discovery depends entirely
+    # on the lateral chain.
     d1_nodes = []
     for i, col in enumerate(LANE_COLS):
-        node = _make_node(rng, 1, col, is_start=(i == 0), allow_dead=False)
+        node = _make_node(rng, 1, col, is_start=(i == 0), allow_dead=False,
+                          gx=i)
         graph['nodes'][node['id']] = node
         d1_nodes.append(node)
         if i == 0:
@@ -351,11 +440,12 @@ def init_anima(seed: int = 0, current_depth: int = 1) -> dict:
             graph['current_node_id'] = node['id']
     for a, b in zip(d1_nodes, d1_nodes[1:]):
         graph['edges'].append((a['id'], b['id']))
+    graph['heads'] = [n['id'] for n in d1_nodes]
     for node in d1_nodes[1:]:
         node['state'] = STATE_AVAILABLE      # reachable sideways from the start
 
     for _ in range(3):
-        _extend_graph(graph, rng)
+        _extend_row(graph, rng)
 
     layout_positions(graph)
     return graph
@@ -373,52 +463,296 @@ def _revive_node(rng, node):
     })
 
 
-def _extend_graph(graph: dict, rng: random.Random):
-    """Grow one depth row: one child per ALIVE lane, at the SAME column.
+def _claim_cells(graph: dict, cells) -> bool:
+    """Book grid cells for a path (Delve invariant: paths never overlap or
+    cross - shared cells are the crossing). Returns False when any cell is
+    already claimed, in which case NOTHING is claimed."""
+    occupied = {tuple(c) for c in graph.get('path_cells', [])}
+    if any(tuple(c) in occupied for c in cells):
+        return False
+    graph.setdefault('path_cells', []).extend([list(c) for c in cells])
+    return True
 
-    Orthogonal topology (§26): the child inherits the parent's column so the
-    edge is perfectly vertical - never diagonal. A lane whose node rolled a
-    dead end simply stops (no children below it), so no unreachable node can
-    ever be generated. Each batch is forced to keep at least one live lane
-    (owner rule: dead ends allowed, but at least one new path always)."""
+
+def _node_cells(graph: dict):
+    """Grid cells occupied by nodes."""
+    return {(int(round(n.get('gx', n['col'] * GX_SCALE))), n['depth'])
+            for n in graph['nodes'].values()}
+
+
+def _gx_of(node: dict) -> int:
+    return int(round(node.get('gx', node['col'] * GX_SCALE)))
+
+
+def _add_lateral(graph: dict, a: dict, b: dict) -> bool:
+    """Link two same-row nodes sideways, claiming any intermediate grid
+    cells (Delve: paths never overlap or cross). Returns False when the
+    edge exists or a cell is blocked."""
+    if a['depth'] != b['depth']:
+        return False
+    pair = tuple(sorted((a['id'], b['id'])))
+    if pair in {tuple(sorted(e)) for e in graph['edges']}:
+        return False
+    gxa, gxb = _gx_of(a), _gx_of(b)
+    if gxa == gxb:
+        return False
+    y = a['depth']
+    # strictly BETWEEN the endpoints - the endpoints are node cells
+    run = (range(gxa + 1, gxb) if gxb > gxa else range(gxb + 1, gxa))
+    cells = [(x, y) for x in run]
+    node_cells = _node_cells(graph)
+    if any(c in node_cells for c in cells):
+        return False
+    if not _claim_cells(graph, cells):
+        return False
+    graph['edges'].append((a['id'], b['id']))
+    return True
+
+
+def _bend_edge(graph: dict, rng, parent: dict, child_gx: int,
+               force_type=None, allow_boss=False,
+               child: dict | None = None) -> dict:
+    """Attach a Delve-style L path: parent -> (parent gx, child row) ->
+    child cell (cardinal, rendered via the waypoint).
+
+    The bend claims a HALF-ROW corridor cell (pgx, y - 0.5) - crossing
+    prevention without eating the row's lateral corridors (two edges can
+    never bend through the same corridor, and the strictly-increasing
+    child ordering makes swaps impossible, so paths never cross). Node
+    cells stay node-only. On conflict the child shifts one step right,
+    giving up after a few tries."""
+    pgx = _gx_of(parent)
+    y = parent['depth'] + 1
+    for attempt in range(6):
+        cgx = child_gx + attempt
+        if child is None and (cgx, y) in _node_cells(graph):
+            continue
+        if cgx == pgx:
+            cells = []                     # straight vertical drop
+        else:
+            cells = [(pgx, y - 0.5)]       # the bend corridor
+        if not _claim_cells(graph, cells):
+            continue
+        child_node = child or _make_node(
+            rng, y, cgx / GX_SCALE, allow_boss=allow_boss,
+            force_type=force_type, gx=cgx)
+        graph['nodes'].setdefault(child_node['id'], child_node)
+        graph['edges'].append((parent['id'], child_node['id']))
+        if pgx != cgx:
+            graph.setdefault('edge_paths', {})[
+                f"{parent['id']}:{child_node['id']}"] = [[pgx, y]]
+        return child_node
+    return None
+
+
+def _repair_degrees(graph: dict, rng, row: int):
+    """Delve degree rule (1/3/4, never 2): any node on `row` with exactly
+    degree 2 gets a lateral edge to a same-row neighbour (left first, then
+    right). Nodes with no free neighbour stay at 2 - Delve's documented
+    rare 'path too long' exception."""
+    deg = {}
+    for p, c in graph['edges']:
+        deg[p] = deg.get(p, 0) + 1
+        deg[c] = deg.get(c, 0) + 1
+    row_nodes = sorted((n for n in graph['nodes'].values()
+                        if n['depth'] == row), key=_gx_of)
+    for i, node in enumerate(row_nodes):
+        if deg.get(node['id'], 0) != 2:
+            continue
+        for j in (i - 1, i + 1):
+            if not (0 <= j < len(row_nodes)):
+                continue
+            other = row_nodes[j]
+            if other.get('dead_end') or deg.get(other['id'], 0) >= 4:
+                continue
+            if _add_lateral(graph, node, other):
+                deg[node['id']] += 1
+                deg[other['id']] += 1
+                break
+
+
+def _extend_row(graph: dict, rng: random.Random):
+    """Grow one depth row with the Delve spine walker (owner ruling
+    2026-12-04, 1:1 parity plan).
+
+    The spine is a set of frontier `heads` that ALWAYS extend - no lane
+    ever dies, so the chart is infinite in every run (issue #47). Heads
+    wander one grid cell per row via bent paths, split at junctions (one
+    node parenting two children, degree 3) and rejoin at confluences (two
+    parents sharing one child, degree 3), keeping the frontier between
+    SPINE_MIN_HEADS and SPINE_MAX_HEADS. Checkpoints land every 5 rows;
+    city bands force a major boss on their first row (Delve parity)."""
     max_d = graph['max_depth']
     next_d = max_d + 1
 
-    prev_nodes = [n for n in graph['nodes'].values()
-                  if n['depth'] == max_d and not n.get('dead_end')]
-    if not prev_nodes:
+    heads = [graph['nodes'][nid] for nid in graph.get('heads', [])
+             if nid in graph['nodes']]
+    if not heads:
+        # Old saves predate `heads` - fall back to the deepest alive row.
+        heads = [n for n in graph['nodes'].values()
+                 if n['depth'] == max_d and not n.get('dead_end')]
+        heads.sort(key=_gx_of)
+        graph['heads'] = [n['id'] for n in heads]
+    if not heads:
         return
-    prev_nodes.sort(key=lambda n: n['col'])
 
-    # A checkpoint every 5 rows; bosses every 10 (via _make_node's allow_boss)
-    checkpoint_slot = rng.randrange(len(prev_nodes)) if next_d % 5 == 0 else None
+    graph['topo_cd'] = max(0, graph.get('topo_cd', 0) - 1)
+    topo = graph['topo_cd'] == 0
+
+    # current degrees - topology events must respect Delve's 1..4 paths
+    # per node: a split adds 2 edges to the parent (deg <= 2 required), a
+    # merge adds 1 to each parent (deg <= 3 required)
+    deg = {}
+    for p, c in graph['edges']:
+        deg[p] = deg.get(p, 0) + 1
+        deg[c] = deg.get(c, 0) + 1
+
+    # 1) plan target gx per head. The wander is anchored to the ENTRANCE
+    # column (gx 0) inside a fixed band - anchoring to the moving mean
+    # made the whole bundle random-walk sideways into a diagonal
+    # staircase (the live-site regression the owner screenshotted).
+    def _wander(gx: int) -> int:
+        if gx > SPREAD_HALF_WIDTH - 1:
+            return gx - 1
+        if gx < -SPREAD_HALF_WIDTH + 1:
+            return gx + 1
+        return gx + rng.choice((-1, 0, 1))
+
+    targets = [_wander(_gx_of(h)) for h in heads]
+    for i in range(1, len(targets)):
+        if targets[i] <= targets[i - 1]:
+            targets[i] = targets[i - 1] + 1
+        if targets[i] > SPREAD_HALF_WIDTH + 1:
+            targets[i] = SPREAD_HALF_WIDTH + 1
+
+    # 2) topology: junction split (one head -> two children) or confluence
+    #    merge (two heads -> one child); both give degree-3 nodes. The
+    #    head count is also mean-reverting: at the extremes the opposite
+    #    event gets double weight.
+    events = {}   # head index -> ('split'|'merge', partner index)
+    split_ok = [i for i, h in enumerate(heads) if deg.get(h['id'], 0) <= 2]
+    split_w = SPLIT_CHANCE * (2.0 if len(heads) <= SPINE_MIN_HEADS else 1.0)
+    merge_w = MERGE_CHANCE * (2.0 if len(heads) >= SPINE_MAX_HEADS else 1.0)
+    if topo and len(heads) < SPINE_MAX_HEADS and split_ok \
+            and rng.random() < split_w:
+        i = rng.choice(split_ok)
+        events[i] = ('split', None)
+        graph['topo_cd'] = TOPO_COOLDOWN
+    elif topo and len(heads) > SPINE_MIN_HEADS and rng.random() < merge_w:
+        pairs = [i for i in range(len(heads) - 1)
+                 if deg.get(heads[i]['id'], 0) <= 3
+                 and deg.get(heads[i + 1]['id'], 0) <= 3]
+        if pairs:
+            i = rng.choice(pairs)
+            events[i] = ('merge', i + 1)
+            graph['topo_cd'] = TOPO_COOLDOWN
+
+    # expand the head list into (parent, target_gx) jobs honouring events
+    jobs = []
+    consumed = set()
+    for i, (head, t) in enumerate(zip(heads, targets)):
+        if i in consumed:
+            continue
+        ev = events.get(i)
+        if ev is None:
+            jobs.append((head, t))
+        elif ev[0] == 'split':
+            jobs.append((head, t - 1))
+            jobs.append((head, t + 1))
+        else:   # merge with the next head: one shared child at midpoint
+            j = ev[1]
+            mid = (t + targets[j]) // 2
+            jobs.append((head, mid, 'shared'))
+            jobs.append((heads[j], mid, 'shared'))
+            consumed.add(j)
+
+    # 3) enforce strictly increasing child cells (no path crossings)
+    for i in range(1, len(jobs)):
+        lo = jobs[i - 1][1] + 1 if jobs[i - 1][0] is not jobs[i][0] \
+            else jobs[i - 1][1] + 1
+        if jobs[i][1] < lo:
+            jobs[i] = (jobs[i][0], lo) + jobs[i][2:]
+
+    # 4) realise the row
+    checkpoint_slot = (rng.randrange(len(jobs))
+                       if next_d % 5 == 0 else None)
+    city_start = city_band_starts(next_d)
     new_nodes = []
-    for i, parent in enumerate(prev_nodes):
+    for i, job in enumerate(jobs):
+        head, tgx = job[0], job[1]
+        shared = len(job) == 3
         force = 'checkpoint' if i == checkpoint_slot else None
-        node = _make_node(rng, next_d, parent['col'],
-                          allow_boss=(next_d % 10 == 0), force_type=force)
-        graph['nodes'][node['id']] = node
-        graph['edges'].append((parent['id'], node['id']))
-        if parent['state'] == STATE_CLEARED and node['state'] == STATE_LOCKED:
-            node['state'] = STATE_AVAILABLE
-        new_nodes.append(node)
+        if i == 0 and city_start is not None:
+            force = 'boss'   # Delve: cities carry a major boss
+        allow_boss = (next_d % 10 == 0) and force is None
+        child = _bend_edge(graph, rng, head, tgx,
+                           force_type=force, allow_boss=allow_boss)
+        if child is None:
+            continue
+        if head['state'] == STATE_CLEARED \
+                and child['state'] == STATE_LOCKED:
+            child['state'] = STATE_AVAILABLE
+        if child not in new_nodes:
+            new_nodes.append(child)
 
-    # Owner rule: dead ends are fine, but every batch keeps ≥1 live path.
-    if all(n.get('dead_end') for n in new_nodes):
-        _revive_node(rng, new_nodes[0])
+    # 4b) side pockets (Delve feel): occasionally pad the row with an
+    # extra node laterally off a descent node. Pockets are TERMINAL loot
+    # rooms - they never join the frontier (only the crawl keeps
+    # descending, exactly like Delve's hidden pockets). They stay
+    # enterable and carry rewards, so they read as bonus rooms, not
+    # chart-killing dead ends.
+    descent_nodes = list(new_nodes)
+    if rng.random() < POCKET_CHANCE and descent_nodes:
+        for _ in range(POCKET_MAX_EXTRA):
+            host = rng.choice(descent_nodes)
+            side = rng.choice((-1, 1))
+            pgx = _gx_of(host) + side
+            if abs(pgx) > SPREAD_HALF_WIDTH + 1:
+                continue
+            if (pgx, next_d) in _node_cells(graph):
+                continue
+            pocket = _make_node(rng, next_d, pgx / GX_SCALE,
+                                allow_boss=False, gx=pgx)
+            graph['nodes'].setdefault(pocket['id'], pocket)
+            graph['edges'].append((host['id'], pocket['id']))
+            new_nodes.append(pocket)
 
-    # Sideways links between consecutive nodes (~70%): flavor + alternate
-    # routes; reachability never depends on them (down-lanes guarantee it).
-    for a, b in zip(new_nodes, new_nodes[1:]):
-        if rng.random() < LATERAL_EDGE_CHANCE:
-            graph['edges'].append((a['id'], b['id']))
+    # 5) Delve degree rule (1..4 paths per node). Rolled laterals land on
+    # the PREVIOUS row - its nodes all have children now (interior), so a
+    # lateral never inflates a frontier tip. Repair fixes any degree-2
+    # stragglers on both rows.
+    deg = {}
+    for p, c in graph['edges']:
+        deg[p] = deg.get(p, 0) + 1
+        deg[c] = deg.get(c, 0) + 1
+    prev_row = sorted((n for n in graph['nodes'].values()
+                       if n['depth'] == max_d), key=_gx_of)
+    for a, b in zip(prev_row, prev_row[1:]):
+        if (deg.get(a['id'], 0) < 4 and deg.get(b['id'], 0) < 4
+                and rng.random() < LATERAL_EDGE_CHANCE):
+            if _add_lateral(graph, a, b):
+                deg[a['id']] = deg.get(a['id'], 0) + 1
+                deg[b['id']] = deg.get(b['id'], 0) + 1
+    _repair_degrees(graph, rng, next_d)
+    _repair_degrees(graph, rng, max_d)
 
-    graph['max_depth'] = next_d
+    # 6) new frontier = the DESCENT children only (pockets are terminal)
+    alive = [n for n in descent_nodes if not n.get('dead_end')]
+    alive.sort(key=_gx_of)
+    # hard cap: the crawl keeps at most SPINE_MAX_HEADS lanes alive, so
+    # the ordering can never cascade the row width into the sky
+    if len(alive) > SPINE_MAX_HEADS:
+        keep = rng.sample(alive[1:-1], SPINE_MAX_HEADS - 2) \
+            if len(alive) > 2 else []
+        alive = [alive[0]] + keep + [alive[-1]]
+    if alive:
+        graph['heads'] = [n['id'] for n in alive]
+        graph['max_depth'] = next_d
     layout_positions(graph)
 
 
 def generate_next_depth(graph: dict, rng: random.Random):
-    _extend_graph(graph, rng)
+    _extend_row(graph, rng)
 
 
 def generate_chart(graph: dict, current_node_id: int,
@@ -720,26 +1054,31 @@ def ensure_row_supply(graph: dict, rng: random.Random, current_id) -> int:
         side = None
     anchor = current if side is None else (right if side == 'right' else left)
 
-    # fresh batch: contiguous beyond the chosen extremity (LANE step = 0.25)
+    # fresh batch: contiguous beyond the chosen extremity (one grid cell
+    # per node, Delve grid parity - col == gx / GX_SCALE stays true)
     n_new = rng.randint(2, 3)
     if side == 'left':
-        base = min(n['col'] for n in row)
-        cols = [base - 0.25 * i for i in range(1, n_new + 1)]
+        base_gx = min(_gx_of(n) for n in row)
+        gxs = [base_gx - i for i in range(1, n_new + 1)]
     else:
-        base = max(n['col'] for n in row)
-        cols = [base + 0.25 * i for i in range(1, n_new + 1)]
+        base_gx = max(_gx_of(n) for n in row)
+        gxs = [base_gx + i for i in range(1, n_new + 1)]
 
     fresh = []
-    for col in cols:
-        node = _make_node(rng, depth, col, allow_dead=False)
+    claimed = {tuple(c) for c in graph.get('path_cells', [])}
+    node_cells = _node_cells(graph)
+    for gx in gxs:
+        if (gx, depth) in claimed or (gx, depth) in node_cells:
+            continue   # Delve: nodes never sit on a path, paths never on nodes
+        node = _make_node(rng, depth, gx / GX_SCALE, allow_dead=False, gx=gx)
         node['state'] = STATE_AVAILABLE
         graph['nodes'][node['id']] = node
         fresh.append(node)
 
     # bridge + lateral chain - every edge stays inside the row (horizontal)
-    graph['edges'].append((anchor['id'], fresh[0]['id']))
+    _add_lateral(graph, anchor, fresh[0])
     for a, b in zip(fresh, fresh[1:]):
-        graph['edges'].append((a['id'], b['id']))
+        _add_lateral(graph, a, b)
 
     layout_positions(graph)
     return len(fresh)
@@ -761,8 +1100,12 @@ def chart_best_depth(chart: dict) -> int:
 
 
 def ensure_depth_rows(graph: dict, rng: random.Random, target_depth: int,
-                      lookahead: int = 2):
-    """Lazily extend the chart until target_depth + lookahead rows exist."""
+                      lookahead: int = 4):
+    """Lazily extend the chart until target_depth + lookahead rows exist.
+
+    Delve reveal radius (owner ruling 2026-12-04, issue #47): the frontier
+    always shows several rows of living chart ahead - the "map keeps
+    going" feel."""
     while graph['max_depth'] < target_depth + lookahead:
         generate_next_depth(graph, rng)
     layout_positions(graph)
