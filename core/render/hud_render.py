@@ -67,6 +67,11 @@ ABILITY_UI_ICONS = {
     'blink':         'blink',
     'lifesteal':     'lifesteal',
     'fire_aura':     'fire_aura',
+    # gun slot (issue #26)
+    'q_double_shot': 'q_double_shot',
+    'q_fan_hammer':  'q_fan_hammer',
+    'q_sky_shot':    'q_sky_shot',
+    'q_ricochet':    'q_ricochet',
 }
 
 

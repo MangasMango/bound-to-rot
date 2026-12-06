@@ -150,6 +150,18 @@ def _ability_summary(ab, tier):
         parts.append(f'{ab["radius"][tier - 1]:.1f} tile aura')
     if 'dps' in ab:
         parts.append(f'{ab["dps"][tier - 1]:.0f} dps')
+    # gun-slot abilities (issue #26): ammo is the resource
+    if 'bullets' in ab and ab['bullets'] != 'mag':
+        parts.append(f'{ab["bullets"][tier - 1]} bullets')
+    if ab.get('bullets') == 'mag':
+        parts.append('empties the magazine')
+    if 'shells' in ab:
+        parts.append(f'{ab["shells"][tier - 1]} shells, '
+                     f'{ab["radius"][tier - 1]:.1f} tile blast')
+    if 'bounces' in ab:
+        parts.append(f'bounces to {ab["bounces"][tier - 1]} enemies')
+    if parts:
+        parts.append('consumes revolver ammo')
     return ', '.join(parts) if parts else ab.get('type', 'active')
 
 

@@ -161,6 +161,11 @@ ICON_MAP = {
     'blink':         'RPG_Teleportation_Stone.png',
     'lifesteal':     'RPG_Skill_Teeth_Fangs_Bite_Beast_Vampire_Blood_Leech_Damage.png',
     'fire_aura':     'Weather_Wildfire_Flame_Element_Hot_Burn.png',
+    # gun slot (issue #26): bullet-driven cowboy abilities
+    'q_double_shot': 'RPG_Item_Weapon_Bullet_Ammo_Ranged_Pierce_Damage.png',
+    'q_fan_hammer':  'RPG_Item_Weapon_Pistol_Gun_Ranged.png',
+    'q_sky_shot':    'RPG_Item_Bomb_Grenade_Explosive.png',
+    'q_ricochet':    'Arrows_Double_Diagonal_Northeast_Southwest.png',
 }
 
 # Cache: name → Texture2D

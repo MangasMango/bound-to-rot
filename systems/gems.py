@@ -36,7 +36,8 @@ Tier (power) comes from the gem's rarity, same RARITY_TIER ladder as organs.
 import random
 
 import systems.abilities as abilities
-from systems.abilities import CONE_POOL, MOVEMENT_POOL, PASSIVE_POOL
+from systems.abilities import (CONE_POOL, GUN_POOL, MOVEMENT_POOL,
+                               PASSIVE_POOL)
 
 # ── key slot -> gem color/item ────────────────────────────────────────
 GEM_SLOTS    = ('Q', 'W', 'E')   # issue #45: R is a pure reload key now
@@ -45,9 +46,11 @@ GEM_SLOT_FOR_COLOR = {v: k for k, v in GEM_COLOR_FOR_SLOT.items()}
 GEM_ITEM_FOR_SLOT = {slot: f'gem_{color}'
                      for slot, color in GEM_COLOR_FOR_SLOT.items()}
 
-# Ability pool offered to each key slot when the gem item is generated.
+# Ability pool offered to each key slot when the gem item is generated
+# (issue #26: Q is the GUN slot - bullet-driven cowboy abilities; W keeps
+# the cones; E keeps movement + survival).
 SLOT_GEM_POOLS = {
-    'Q': list(CONE_POOL),
+    'Q': list(GUN_POOL),
     'W': list(MOVEMENT_POOL),
     'E': list(PASSIVE_POOL) + list(CONE_POOL),
 }
