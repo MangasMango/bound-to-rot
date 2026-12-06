@@ -603,6 +603,9 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         self._ammo_max = AMMO_MAX
         self._reload_t = 0.0          # remaining reload seconds
         self._reload_total = 0.0      # the reload's full duration (spin math)
+        # gun abilities (issue #26): staggered shot bursts + falling shells
+        self._ability_bursts = []
+        self._sky_shells = []
         self._orb_spin = 0.0          # degrees the cylinder icon is twisted
         self._dry_fire_t = 0.0        # dry-click sound throttle
 
@@ -1750,6 +1753,10 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
             self._ability_cds[k] = max(0.0, self._ability_cds[k] - dt)
         for k in self._gem_cds:
             self._gem_cds[k] = max(0.0, self._gem_cds[k] - dt)
+        # gun-ability bursts (issue #26): staggered shots; each tick fires
+        # one REAL revolver bullet, retargeting when the victim died
+        self._tick_gun_bursts(dt)
+        self._tick_sky_shells(dt)
         self._flask_cd = max(0.0, self._flask_cd - dt)
         self._second_wind_cooldown = max(0.0, self._second_wind_cooldown - dt)
         # Flask effects (T slot): regen over time + timed haste multiplier
@@ -2372,40 +2379,57 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
 
     # ── gunslinger ranged auto-attack ─────────────────────────────────
 
-    def _fire_bullet(self, target, equip_effects: dict):
+    def _shot_breakdown(self, equip_effects: dict):
+        """The revolver's typed breakdown + total for ONE shot (owner
+        ruling: every attack carries the full typed breakdown - the
+        physical base plus every other typed flat, each scaled by its own
+        percent axis; components stay (base, flat) pairs so mitigation can
+        spare the attribute flats from armour)."""
+        flat_dmg = (equip_effects['attack_damage']
+                    + self.stats.get('damage_flat', {}).get('physical', 0.0))
+        if self._angel_timer > 0:
+            flat_dmg = int(flat_dmg * 1.5) + 1
+        dmg_flat = self.stats.get('damage_flat', {})
+        dmg_pct = self.stats.get('damage_pct', {})
+        breakdown = {}
+        for t in ('physical', 'magic', 'rot', 'cold', 'lightning', 'fire'):
+            base_part = ((ATTACK_DAMAGE * self.stats.get('attack_damage_mult', 1.0)
+                          + flat_dmg) if t == 'physical' else 0.0)
+            flat_part = dmg_flat.get(t, 0.0)
+            scale = 1.0 + dmg_pct.get(t, 0.0)
+            if base_part > 0 or flat_part > 0:
+                breakdown[t] = {'base': base_part * scale,
+                                'flat': flat_part * scale}
+        ranged_dmg = int(sum(c['base'] + c['flat']
+                             for c in breakdown.values()))
+        return breakdown, ranged_dmg
+
+    def _fire_bullet(self, target, equip_effects: dict, dmg_mult: float = 1.0,
+                     consume_ammo: bool = True, origin=None):
         """Fire a shot at `target`: roll the hit NOW (so crit/accuracy use
         the firing-time stats), let the bullet fly with travel time, and
-        deliver damage + popups when it arrives (_update_bullets)."""
+        deliver damage + popups when it arrives (_update_bullets).
+
+        Gun-ability hooks (issue #26): `dmg_mult` scales the whole shot
+        (ricochet falloff), `consume_ammo=False` lets bounce hops fly free
+        of the cylinder, `origin` re-bases the muzzle (a ricochet continues
+        from its victim, not from the player)."""
         tx, ty = target['x'], target['y']
         # muzzle starts a bit out from the body, toward the target
-        d = math.hypot(tx - self.px, ty - self.py) or 1.0
-        sx = self.px + (tx - self.px) / d * 0.35
-        sy = self.py + (ty - self.py) / d * 0.35
+        ox, oy = (self.px, self.py) if origin is None else origin
+        d = math.hypot(tx - ox, ty - oy) or 1.0
+        sx = ox + (tx - ox) / d * 0.35
+        sy = oy + (ty - oy) / d * 0.35
         if _is_enemy_immune(target, 'physical'):
             result = {'damage': 0, 'evaded': False, 'crit': False,
                       'crushing': False, 'strikes': None, 'immune': True}
         else:
-            flat_dmg = (equip_effects['attack_damage']
-                        + self.stats.get('damage_flat', {}).get('physical', 0.0))
-            if self._angel_timer > 0:
-                flat_dmg = int(flat_dmg * 1.5) + 1
-            # every shot carries the FULL typed breakdown (owner ruling):
-            # the revolver's physical base + every other typed flat, each
-            # scaled by its own percent axis; components stay (base, flat)
-            # pairs so mitigation can spare the attribute flats from armour
-            dmg_flat = self.stats.get('damage_flat', {})
-            dmg_pct = self.stats.get('damage_pct', {})
-            breakdown = {}
-            for t in ('physical', 'magic', 'rot', 'cold', 'lightning', 'fire'):
-                base_part = ((ATTACK_DAMAGE * self.stats.get('attack_damage_mult', 1.0)
-                              + flat_dmg) if t == 'physical' else 0.0)
-                flat_part = dmg_flat.get(t, 0.0)
-                scale = 1.0 + dmg_pct.get(t, 0.0)
-                if base_part > 0 or flat_part > 0:
-                    breakdown[t] = {'base': base_part * scale,
-                                    'flat': flat_part * scale}
-            ranged_dmg = int(sum(c['base'] + c['flat']
-                                 for c in breakdown.values()))
+            breakdown, ranged_dmg = self._shot_breakdown(equip_effects)
+            if dmg_mult != 1.0:
+                for comp in breakdown.values():
+                    comp['base'] *= dmg_mult
+                    comp['flat'] *= dmg_mult
+                ranged_dmg = int(ranged_dmg * dmg_mult)
             crit_chance = min(0.75, self.stats.get('_crit_chance', 0.0)
                               + equip_effects['crit_chance'])
             crushing_chance = min(0.75, self.stats.get('crushing_blow_pct', 0.0)
@@ -2440,11 +2464,149 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         self.audio.revolver_shot()
         # the cylinder loses one chamber; the emptied cylinder spins up the
         # auto-reload immediately (no dead click needed first)
-        self._ammo = max(0, self._ammo - 1)
-        # the icon twists +60 per spent round and eases back to 0
-        self._orb_spin = 60.0
-        if self._ammo <= 0:
-            self._start_reload()
+        if consume_ammo:
+            self._ammo = max(0, self._ammo - 1)
+            # the icon twists +60 per spent round and eases back to 0
+            self._orb_spin = 60.0
+            if self._ammo <= 0:
+                self._start_reload()
+        return self._bullets[-1]
+
+    def _tick_gun_bursts(self, dt):
+        """Advance the gun-ability burst queue (issue #26): fire one REAL
+        revolver bullet per due entry, retargeting when the victim died
+        mid-burst (Fan the Hammer's classic-western move)."""
+        live = []
+        for b in self._ability_bursts:
+            b['delay'] -= dt
+            if b['delay'] > 0:
+                live.append(b)
+                continue
+            target = self._retarget_burst(b)
+            if target is not None and self._ammo > 0:
+                self._fire_bullet(target, self._equipped_bonuses())
+        self._ability_bursts = live
+
+    def _tick_sky_shells(self, dt):
+        """Advance falling Sky Shot shells (issue #26): detonate on land."""
+        live = []
+        for s in self._sky_shells:
+            s['timer'] -= dt
+            if s['timer'] > 0:
+                live.append(s)
+            else:
+                self._detonate_sky_shell(s)
+        self._sky_shells = live
+
+    def _gun_target_for_cast(self, max_r: float = 10.0):
+        """Living enemy nearest to the mouse cursor (the aim point), for
+        the gun slot's cast targeting (issue #26). None when no enemy is
+        within range - the cast then does not fire."""
+        cw, ch = rl.get_screen_width(), rl.get_screen_height()
+        wx, wy = self.iso.screen_to_world(rl.get_mouse_x(), rl.get_mouse_y(),
+                                          cw, ch)
+        best, bd = None, None
+        for z in self.zombies:
+            if z['health'] <= 0:
+                continue
+            d = math.hypot(z['x'] - wx, z['y'] - wy)
+            if bd is None or d < bd:
+                best, bd = z, d
+        pd = math.hypot(best['x'] - self.px, best['y'] - self.py) \
+            if best is not None else 0.0
+        return best if best is not None and pd <= max_r else None
+
+    def _retarget_burst(self, b):
+        """Fan-the-Hammer rule (issue #26): if the queued victim died
+        mid-burst, the remaining shots move to the nearest living enemy
+        (classic western move - keep fanning into the crowd)."""
+        t = b.get('target')
+        if t is not None and t.get('health', 0) > 0:
+            return t
+        best, bd = None, None
+        for z in self.zombies:
+            if z['health'] <= 0:
+                continue
+            d = math.hypot(z['x'] - b.get('tx', self.px),
+                           z['y'] - b.get('ty', self.py))
+            if bd is None or d < bd:
+                best, bd = z, d
+        if best is not None:
+            b['target'] = best
+            b['tx'], b['ty'] = best['x'], best['y']
+        return best
+
+    def _detonate_sky_shell(self, shell):
+        """A Sky Shot shell lands (issue #26): AoE explosion carrying the
+        shooter's current typed shot breakdown to every enemy in radius."""
+        x, y, radius = shell['x'], shell['y'], shell['radius']
+        self._spawn_hit_vfx(x, y)
+        self._spawn_glow(x, y, color=rl.Color(255, 180, 60, 200), scale=1.4)
+        self.audio.bullet_impact()
+        pen = self.stats.get('penetration_pct', {})
+        hit_any = False
+        for z in self.zombies:
+            if z['health'] <= 0 or _is_enemy_immune(z, 'physical'):
+                continue
+            if math.hypot(z['x'] - x, z['y'] - y) > radius:
+                continue
+            breakdown = {t: dict(c) for t, c in shell['breakdown'].items()}
+            crit = _rnd.random() < min(
+                0.75, self.stats.get('_crit_chance', 0.0)
+                + self._equipped_bonuses()['crit_chance'])
+            if crit:
+                for comp in breakdown.values():
+                    comp['base'] *= combat.CRIT_MULT
+                    comp['flat'] *= combat.CRIT_MULT
+            dealt = self._apply_typed_attack(z, breakdown, pen)
+            if dealt <= 0:
+                continue
+            hit_any = True
+            self._apply_lifesteal(dealt)
+            self._log_combat(
+                f"Sky shell hit {enemy_display_name(z.get('enemy_type'))} "
+                f"for {dealt}{'  CRIT' if crit else ''}",
+                'crit' if crit else 'hit')
+            if crit:
+                self._spawn_crit_sparkles(z['x'], z['y'])
+            if z['health'] <= 0:
+                self._log_combat(
+                    f"Killed {enemy_display_name(z.get('enemy_type'))} (sky shell)",
+                    'kill')
+                self._register_enemy_kill(z)
+                z['death_timer'] = 0.0
+                self._spawn_enemy_drops(z['x'], z['y'],
+                                        z.get('enemy_type', 'skeleton'))
+        if hit_any:
+            self.audio.hitmarker()
+
+    def _bounce_shot(self, bullet, victim):
+        """Ricochet hop (issue #26): the bullet continues from its victim
+        to the nearest unhit enemy, losing 30% damage per hop."""
+        if bullet.get('bounces_left', 0) <= 0:
+            return
+        if 'bounce_mult' not in bullet or 'bounce_falloff' not in bullet:
+            return
+        best, bd = None, None
+        for z in self.zombies:
+            if z['health'] <= 0 or id(z) in bullet.get('hit_ids', set()):
+                continue
+            d = math.hypot(z['x'] - victim['x'], z['y'] - victim['y'])
+            if bd is None or d < bd:
+                best, bd = z, d
+        if best is None:
+            return
+        mult = bullet['bounce_mult'] * bullet['bounce_falloff']
+        newb = self._fire_bullet(
+            best, self._equipped_bonuses(), dmg_mult=mult,
+            consume_ammo=False, origin=(victim['x'], victim['y']))
+        if newb is None:
+            return
+        newb['bounces_left'] = bullet['bounces_left'] - 1
+        newb['bounce_falloff'] = bullet['bounce_falloff']
+        newb['bounce_mult'] = mult
+        newb['hit_ids'] = bullet.get('hit_ids', set()) | {id(best)}
+        self._log_combat('Ricochet!', 'hit')
 
     def reload_duration(self) -> float:
         """Seconds a full cylinder reload takes (owner ruling: 3.0 s base,
@@ -2538,6 +2700,10 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                                     target.get('enemy_type', 'skeleton'))
             if self.attack_target is target:
                 self.attack_target = None
+        # ricochet (issue #26): the bullet continues from its victim
+        # (plain revolver shots carry no bounce fields)
+        if bullet.get('bounces_left') is not None:
+            self._bounce_shot(bullet, target)
 
     def _find_drop_near(self, tile_col: float, tile_row: float, radius: float = 0.8):
         best, best_d = None, radius
@@ -2870,6 +3036,14 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         if cds.get(slot, 0.0) > 0:
             return False
 
+        # Gun slot (issue #26): ammo and a living target are hard gates -
+        # a cast without either must not spend the cooldown.
+        if ability_id.startswith('q_'):
+            if self._ammo <= 0:
+                return False
+            if self._gun_target_for_cast() is None:
+                return False
+
         cd_list = ab.get('cooldown')
         if cd_list:
             cdr = self.stats.get('_cooldown_recovery_pct', 0.0) + self._equipped_bonuses()['cooldown_recovery_pct']
@@ -3053,6 +3227,60 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                     self.py + math.sin(angle) * 0.5,
                     color=rl.Color(255, 100, 20, 255),
                 )
+
+        # ── gun slot (issue #26): every ability rides the REAL shot
+        #    pipeline (_fire_bullet - typed breakdown, crit, crush,
+        #    knockback) and consumes revolver ammo ────────────────────
+        elif ability_id == 'q_double_shot':
+            target = self._gun_target_for_cast()
+            n_bul = min(ab['bullets'][tier - 1], self._ammo)
+            for i in range(n_bul):
+                self._ability_bursts.append(
+                    {'delay': i * ab['burst_delay'], 'target': target,
+                     'tx': target['x'], 'ty': target['y']})
+
+        elif ability_id == 'q_fan_hammer':
+            target = self._gun_target_for_cast()
+            for i in range(self._ammo):        # the WHOLE cylinder
+                self._ability_bursts.append(
+                    {'delay': i * ab['burst_delay'], 'target': target,
+                     'tx': target['x'], 'ty': target['y']})
+            self._log_combat('Fan the Hammer - emptying the magazine!', 'info')
+
+        elif ability_id == 'q_sky_shot':
+            target = self._gun_target_for_cast()
+            shells = min(ab['shells'][tier - 1], self._ammo)
+            radius = ab['radius'][tier - 1]
+            # shells are ammo fired into the air: spend them up-front, the
+            # explosions carry the shooter's current shot damage
+            self._ammo = max(0, self._ammo - shells)
+            self._orb_spin = 60.0
+            if self._ammo <= 0:
+                self._start_reload()
+            breakdown, ranged_dmg = self._shot_breakdown(self._equipped_bonuses())
+            for i in range(shells):
+                off = (0.0, 0.0) if i == 0 else (
+                    _rnd.uniform(-radius, radius), _rnd.uniform(-radius, radius))
+                self._sky_shells.append({
+                    'x': tile_col + off[0], 'y': tile_row + off[1],
+                    'timer': ab['shell_delay'] + i * 0.12,
+                    'breakdown': {t: dict(c) for t, c in breakdown.items()},
+                    'radius': radius, 'dmg': ranged_dmg,
+                })
+                self._spawn_glint(self.px + _rnd.uniform(-0.2, 0.2),
+                                  self.py - _rnd.uniform(0.1, 0.3),
+                                  color=rl.Color(255, 220, 120, 255),
+                                  scale=0.5)
+            self._log_combat(f'Sky Shot - {shells} shells incoming', 'info')
+
+        elif ability_id == 'q_ricochet':
+            target = self._gun_target_for_cast()
+            bullet = self._fire_bullet(target, self._equipped_bonuses())
+            bullet['bounces_left'] = ab['bounces'][tier - 1]
+            bullet['bounce_falloff'] = ab['falloff']
+            bullet['bounce_mult'] = 1.0      # the FIRST hop multiplies from this
+            bullet['hit_ids'] = {id(target)}
+            self._log_combat('Ricochet away!', 'info')
 
         return True
 

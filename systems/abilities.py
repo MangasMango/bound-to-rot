@@ -32,6 +32,33 @@ RARITY_TIER = {'common': 0, 'uncommon': 1, 'rare': 2, 'epic': 3, 'legendary': 4,
                'mythic': 4}   # mythic tops the same tier-5 ladder (King of Pikes)
 
 ABILITIES = {
+    # ── active: gun slot Q (issue #26 - the cowboy fantasy; every ability
+    #    consumes revolver ammo and rides the real shot pipeline) ──────
+    'q_double_shot': {
+        'label': 'Double Shot', 'short': 'Double', 'type': 'active', 'dmg_type': 'physical',
+        'cooldown': [6.0, 5.4, 4.8, 4.2, 3.6],
+        'bullets':  [2, 2, 3, 3, 4],
+        'burst_delay': 0.09,
+    },
+    'q_fan_hammer': {
+        'label': 'Fan the Hammer', 'short': 'Fan', 'type': 'active', 'dmg_type': 'physical',
+        'cooldown': [14.0, 13.0, 12.0, 11.0, 10.0],
+        'bullets':  'mag',          # empties the whole cylinder
+        'burst_delay': 0.09,
+    },
+    'q_sky_shot': {
+        'label': 'Sky Shot', 'short': 'Sky', 'type': 'active', 'dmg_type': 'physical',
+        'cooldown': [10.0, 9.0, 8.0, 7.0, 6.0],
+        'shells':   [2, 3, 3, 4, 5],
+        'radius':   [1.2, 1.4, 1.6, 1.8, 2.0],
+        'shell_delay': 0.35,
+    },
+    'q_ricochet': {
+        'label': 'Ricochet', 'short': 'Rico', 'type': 'active', 'dmg_type': 'physical',
+        'cooldown': [8.0, 7.2, 6.4, 5.6, 5.0],
+        'bounces':  [2, 3, 4, 5, 6],
+        'falloff':  0.7,
+    },
     # ── active: cones (liver) ─────────────────────────────────────────
     'cone_physical': {
         'label': 'Physical Cone', 'short': 'Phys', 'type': 'active', 'dmg_type': 'physical',
@@ -91,6 +118,7 @@ ABILITIES = {
 }
 
 CONE_POOL     = [k for k, v in ABILITIES.items() if k.startswith('cone_')]
+GUN_POOL      = [k for k, v in ABILITIES.items() if k.startswith('q_')]
 MOVEMENT_POOL = ['dash', 'blink']
 # Explicit list: these ARE actives now (pressed on E), the pool name only
 # describes their former always-on life. Kept for gems.py pool wiring.
