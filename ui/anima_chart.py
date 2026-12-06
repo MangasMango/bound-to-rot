@@ -314,6 +314,42 @@ class AnimaChartScreen:
                 continue
             rl.draw_rectangle(self._ox, int(y1), vw, int(y2 - y1),
                               rl.Color(col[0], col[1], col[2], 60))
+        # Delve city bands (owner ruling 2026-12-04): a gilded overlay +
+        # band label at the city breakpoints (>=50/90/130, then periodic)
+        for zone_start in range(1, max_depth + 1, anima_gen.ZONE_PERIOD):
+            tier = anima_gen.city_tier_at_depth(zone_start)
+            if tier is None:
+                continue
+            start = anima_gen.city_band_starts(zone_start)
+            zy1 = (start - 1) * anima_gen.CHART_ROW_SPACING
+            zy2 = (start + anima_gen.CITY_BAND_WIDTH - 1) \
+                * anima_gen.CHART_ROW_SPACING
+            y1 = (zy1 - self.cam_y) * self.zoom + vh // 2 + self._oy
+            y2 = (zy2 - self.cam_y) * self.zoom + vh // 2 + self._oy
+            if y2 < self._oy - 50 or y1 > self._oy + vh + 50:
+                continue
+            rl.draw_rectangle(self._ox, int(y1), vw, int(y2 - y1),
+                              rl.Color(210, 170, 60, 34))
+            label = ('CITY', 'DEEP CITY', 'GRAND CITY')[min(2, tier)]
+            fs = max(10, int(14 * self.zoom))
+            fonts.draw(label, self._ox + 8, int(y1) + 4, fs,
+                       rl.Color(255, 215, 120, 200))
+
+    def _edge_points(self, parent, child, graph, vw, vh):
+        """Screen points for an edge, following the Delve bend waypoint
+        (parent -> parent column on the child row -> child) when the edge
+        has one; straight node-to-node otherwise."""
+        wp = (graph.get('edge_paths') or {}).get(
+            f"{parent['id']}:{child['id']}")
+        points = [self._nsp(parent, vw, vh)]
+        for gx, gy in (wp or []):
+            px = gx * anima_gen.CHART_COL_SPACING / anima_gen.GX_SCALE
+            py = (gy - 1) * anima_gen.CHART_ROW_SPACING
+            sx = (px - self.cam_x) * self.zoom + vw // 2 + self._ox
+            sy = (py - self.cam_y) * self.zoom + vh // 2 + self._oy
+            points.append((sx, sy))
+        points.append(self._nsp(child, vw, vh))
+        return points
 
     def _draw_edges(self, vw, vh, graph, revealed):
         for parent_id, child_id in graph['edges']:
@@ -321,8 +357,8 @@ class AnimaChartScreen:
             child = graph['nodes'].get(child_id)
             if parent is None or child is None:
                 continue
-            p = self._nsp(parent, vw, vh)
-            c = self._nsp(child, vw, vh)
+            pts = self._edge_points(parent, child, graph, vw, vh)
+            p, c = pts[0], pts[-1]
             if c[1] < self._oy - 80 or p[1] > self._oy + vh + 80:
                 continue
             known = parent_id in revealed or child_id in revealed
@@ -334,21 +370,32 @@ class AnimaChartScreen:
             else:
                 col = _FOG_COL
                 thick = max(1, int(3 * self.zoom))
-            rl.draw_line(int(p[0]), int(p[1]), int(c[0]), int(c[1]), col)
+            for i in range(len(pts) - 1):
+                rl.draw_line(int(pts[i][0]), int(pts[i][1]),
+                             int(pts[i + 1][0]), int(pts[i + 1][1]), col)
             if known:
-                rl.draw_line(int(p[0]), int(p[1]) + thick, int(c[0]),
-                             int(c[1]) + thick,
-                             rl.Color(accent[0], accent[1], accent[2], 70))
+                for i in range(len(pts) - 1):
+                    rl.draw_line(int(pts[i][0]), int(pts[i][1]) + thick,
+                                 int(pts[i + 1][0]), int(pts[i + 1][1]) + thick,
+                                 rl.Color(accent[0], accent[1], accent[2], 70))
 
     def _draw_route(self, vw, vh, graph):
         route = [nid for nid in self.chart.get('route', []) if nid in graph['nodes']]
         if len(route) < 2:
             return
-        points = [self._nsp(graph['nodes'][nid], vw, vh) for nid in route]
-        for i in range(len(points) - 1):
-            rl.draw_line_ex(rl.Vector2(points[i][0], points[i][1]),
-                            rl.Vector2(points[i + 1][0], points[i + 1][1]),
-                            max(2.0, 3.5 * self.zoom), _ROUTE_COL)
+        # follow the Delve bends: consecutive route pairs reuse their edge
+        # waypoint when the pair is a graph edge
+        segs = []
+        for i in range(len(route) - 1):
+            a, b = graph['nodes'].get(route[i]), graph['nodes'].get(route[i + 1])
+            if a is None or b is None:
+                continue
+            segs.append(self._edge_points(a, b, graph, vw, vh))
+        for pts in segs:
+            for j in range(len(pts) - 1):
+                rl.draw_line_ex(rl.Vector2(pts[j][0], pts[j][1]),
+                                rl.Vector2(pts[j + 1][0], pts[j + 1][1]),
+                                max(2.0, 3.5 * self.zoom), _ROUTE_COL)
 
     def _draw_nodes(self, vw, vh, graph, revealed):
         current_id = self.chart.get('current_node_id')
@@ -487,6 +534,13 @@ class AnimaChartScreen:
                            anima_gen.ZONE_PERIOD):
             ty = gy + int(gauge_h * (1.0 - depth / max(1, max_depth)))
             rl.draw_rectangle(gx - 4, ty, 6, 2, rl.Color(255, 255, 255, 160))
+        # Delve city bands (owner ruling 2026-12-04): gold ticks at the
+        # city breakpoints
+        for depth in range(1, max_depth + 1):
+            if anima_gen.city_band_starts(depth) == depth:
+                ty = gy + int(gauge_h * (1.0 - depth / max(1, max_depth)))
+                rl.draw_rectangle(gx - 6, ty, 10, 3,
+                                  rl.Color(255, 215, 120, 230))
 
     def _draw_tooltip(self, vw, vh, graph):
         """PoE-style node tooltip: gold header (node title + zone), body
@@ -514,6 +568,8 @@ class AnimaChartScreen:
             body.append((f"DEPTH: {node['depth']}", rl.Color(120, 200, 255, 255)))
             body.append((f"MONSTER LEVEL: {node['enemy_level']}",
                          rl.Color(255, 150, 120, 255)))
+            if zone.get('city') is not None:
+                body.append(('CITY BIOME', rl.Color(255, 215, 120, 255)))
             rewards = node.get('rewards') or []
             if looted:
                 body.append(('COMPLETED', rl.Color(140, 144, 158, 255)))

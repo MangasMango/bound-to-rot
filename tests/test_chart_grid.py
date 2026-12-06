@@ -39,14 +39,28 @@ def _grown_graph(seed=7, rows=6):
 
 
 def _assert_orthogonal(test, graph):
+    """Delve parity (owner ruling 2026-12-04): paths are CARDINAL - a
+    bent edge runs vertically from the parent's column, then horizontally
+    on the child's row (one L per row-step). Waypoints in
+    graph['edge_paths'] carry the bend; edges without waypoints must be
+    same-column straight drops."""
     for p, c in graph['edges']:
         a, b = graph['nodes'][p], graph['nodes'][c]
         if a['depth'] == b['depth']:
             continue                      # lateral: same row is fine
         test.assertEqual(b['depth'], a['depth'] + 1,
                          f'{p}->{c} jumps depth {a["depth"]}->{b["depth"]}')
-        test.assertAlmostEqual(a['col'], b['col'], places=9,
-                               msg=f'{p}->{c} runs diagonally')
+        gx = lambda n: anima_gen._gx_of(n)
+        wp = (graph.get('edge_paths') or {}).get(f'{p}:{c}')
+        if wp:
+            test.assertEqual(len(wp), 1, f'{p}->{c}: one bend per row-step')
+            test.assertEqual(wp[0][0], gx(a),
+                             f'{p}->{c}: bend must sit on the parent column')
+            test.assertEqual(wp[0][1], b['depth'],
+                             f'{p}->{c}: bend must sit on the child row')
+        else:
+            test.assertAlmostEqual(a['col'], b['col'], places=9,
+                                   msg=f'{p}->{c} runs diagonally')
 
 
 def _reachable_from(graph, start_id):
@@ -70,12 +84,30 @@ class TestOrthogonalEdges(unittest.TestCase):
         for seed in (1, 7, 42):
             _assert_orthogonal(self, _grown_graph(seed))
 
-    def test_children_inherit_the_parent_lane(self):
+    def test_bent_paths_claim_a_unique_corridor(self):
+        """Delve parity (owner ruling 2026-12-04): a bent edge's waypoint
+        sits at the bend (parent column, child row) and the edge books a
+        half-row corridor cell - two edges can never bend through the same
+        corridor, so paths never cross. Corridor cells never coincide with
+        node cells or lateral runs (those live on integer rows)."""
         graph = _grown_graph()
+        claimed = {tuple(c) for c in graph.get('path_cells', [])}
         for p, c in graph['edges']:
             a, b = graph['nodes'][p], graph['nodes'][c]
             if b['depth'] == a['depth'] + 1:
-                self.assertEqual(a['col'], b['col'])
+                wp = (graph.get('edge_paths') or {}).get(f'{p}:{c}')
+                if a['col'] == b['col']:
+                    self.assertIsNone(wp, f'{p}->{c}: straight drop needs no bend')
+                    continue
+                self.assertIsNotNone(wp, f'{p}->{c}: bent edge lacks a waypoint')
+                self.assertEqual(wp, [[anima_gen._gx_of(a), b['depth']]])
+                corridor = (anima_gen._gx_of(a), b['depth'] - 0.5)
+                self.assertIn(corridor, claimed,
+                              f'{p}->{c}: corridor {corridor} unclaimed')
+        # no corridor ever sits on a node cell (half-rows are corridor-only)
+        node_cells = anima_gen._node_cells(graph)
+        for cell in claimed:
+            self.assertNotIn(cell, node_cells)
 
 
 class TestRowShape(unittest.TestCase):
@@ -129,21 +161,15 @@ class TestReachability(unittest.TestCase):
                 self.assertFalse(parent.get('dead_end'),
                                  'a dead end parented a deeper node')
 
-    def test_laterals_exist_but_are_not_guaranteed(self):
-        """New rows roll ~70% - over enough rows both cases must occur."""
+    def test_laterals_exist(self):
+        """Delve parity (owner ruling 2026-12-04): rolled laterals plus the
+        degree repair keep in-row connections common - the degree rule
+        itself is pinned in tests/test_delve_grid.py."""
         graph = _grown_graph(seed=9, rows=10)
         same_row_edges = [e for e in graph['edges']
                           if graph['nodes'][e[0]]['depth']
                           == graph['nodes'][e[1]]['depth']]
         self.assertTrue(same_row_edges)
-        # not every consecutive pair is linked (random subset)
-        total_pairs = 0
-        rows = {}
-        for n in graph['nodes'].values():
-            rows.setdefault(n['depth'], []).append(n)
-        for row in rows.values():
-            total_pairs += max(0, len(row) - 1)
-        self.assertLess(len(same_row_edges), total_pairs)
 
 
 class TestFindRouteBothWays(unittest.TestCase):
