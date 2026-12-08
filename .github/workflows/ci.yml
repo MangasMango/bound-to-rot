@@ -12,9 +12,10 @@ jobs:
         with:
           fetch-depth: 0
       # Issue #80: the hand-rolled shell regex is replaced by commitlint
-      # with its default conventional ruleset (see commitlint.config.js -
-      # merge commits stay exempt). Lint locally before pushing:
-      #   npx commitlint --from HEAD~1
+      # with its default conventional ruleset (see commitlint.config.cjs -
+      # .cjs because Node treats a bare .js config as an ES module and
+      # module.exports would fail to load; merge commits stay exempt).
+      # Lint locally before pushing:  npx commitlint --from HEAD~1
       - name: Validate commit messages (commitlint)
         uses: wagoid/commitlint-github-action@v6
 

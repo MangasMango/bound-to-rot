@@ -1349,7 +1349,9 @@ class MenuSystem:
         ('UI Panels & Icons',
          ('RPG Inventory + Health Orb 1.1 by itsmars (CC0 1.0)',
           '1-bit Pixel Icons by Nikoichu (CC0 1.0)',
-          'Icons - Dark Magic by Cethiel (CC0 1.0)')),
+          'Icons - Dark Magic by Cethiel (CC0 1.0)',
+          'Colored ability icons by the Ancient Beast project & '
+          'random223 (CC BY-SA 3.0)')),
         ('Menu GUI Kit',
          ('RPG GUI Construction Kit v1.0 by Lamoot (CC BY 3.0)',)),
         ('Sound Effects',

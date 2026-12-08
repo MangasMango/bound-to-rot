@@ -1061,16 +1061,32 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
 
         def _ability_icons():
             icon_dir = os.path.join(_ASSETS, 'ability-icons')
-            # The shipped pack (cethiel, OGA/Patreon - see the pack's
-            # credits.txt) uses numbered slots; the owner's assignment:
-            #   01 vortex   → blink
-            #   02 runic    → fire_aura (flames around the caster)
-            #   03 rays     → cone_lightning
-            #   04 blast    → cone_physical
-            #   05 comet    → dash
-            #   06 thorns   → cone_cold (icy ring)
-            #   07 orbs     → cone_magic
-            #   08 skull    → lifesteal
+            # Two packs, primary first:
+            #   * "colored ability icons" - the old Ancient Beast set
+            #     (CC BY-SA 3.0, Ancient Beast project + random223; see the
+            #     subfolder's license.txt). Themed per-ability picks by the
+            #     owner's variety request (issue #26 session).
+            #   * "Icons - Dark Magic" by Cethiel (CC0 1.0) - the numbered
+            #     01..08 fallback for anything the Beast set does not map.
+            beast = {
+                'q_double_shot':  'abolished ethereal fire.jpg',
+                'q_fan_hammer':   'nightmafury.jpg',
+                'q_sky_shot':     'shadow blast.jpg',
+                'q_ricochet':     'abolished chaos bolt 2.jpg',
+                'cone_physical':  'werewolf shredder.jpg',
+                'cone_fire':      'magma infernal.jpg',
+                'cone_cold':      'icedemon iceshard.jpg',
+                'cone_lightning': 'abolishedriftstrike.jpg',
+                'cone_magic':     'abolished chaosbolt.jpg',
+                'dash':           'Tactical Flight.jpg',
+                'blink':          'Astral Light.jpg',
+                'lifesteal':      'Unicorn blood b.jpg',
+                'fire_aura':      'Power Gliph.jpg',
+            }
+            for ability_id, filename in beast.items():
+                p = os.path.join(icon_dir, 'old Ancient Beast icons', filename)
+                if os.path.exists(p):
+                    self._ability_icons[ability_id] = rl.load_texture(p)
             icon_map = [
                 ('01', ['blink']),
                 ('02', ['fire_aura']),
@@ -1085,7 +1101,7 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 if os.path.exists(p):
                     tex = rl.load_texture(p)
                     for ability_id in ability_ids:
-                        self._ability_icons[ability_id] = tex
+                        self._ability_icons.setdefault(ability_id, tex)
         add(_ability_icons)
 
         def _filters():
