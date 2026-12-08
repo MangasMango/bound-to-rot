@@ -1167,12 +1167,18 @@ class HudRenderMixin:
             if ab_id:
                 icon = self._ability_icons.get(ab_id)
             if icon and icon.id > 0:
-                # full-bleed art slot: the ability-icons pack carries its
-                # own dark square art, so it covers the whole frame and
-                # the key label stays on top
+                # art slot with padding: the ability-icons pack carries
+                # its own dark square art; full-bleed swallowed the frame's
+                # border, so the art is inset ~9% per side (the key label
+                # stays on top)
+                icon_pad = max(1, asz // 7)   # ~14% per side - the pack art
+                                              # must never touch the frame
                 rl.draw_texture_pro(icon,
                     rl.Rectangle(0, 0, float(icon.width), float(icon.height)),
-                    srect, rl.Vector2(0, 0), 0.0, rl.WHITE)
+                    rl.Rectangle(float(sx + icon_pad), float(a_y + icon_pad),
+                                 float(asz - 2 * icon_pad),
+                                 float(asz - 2 * icon_pad)),
+                    rl.Vector2(0, 0), 0.0, rl.WHITE)
             elif ab_id and ABILITY_UI_ICONS.get(ab_id):
                 icons.draw(ABILITY_UI_ICONS[ab_id],
                            int(sx + bpx(12)), int(a_y + bpx(12)),

@@ -1,5 +1,13 @@
-Ability icons - "Icons - Dark Magic" by Cethiel
-License: CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/)
-Source: https://opengameart.org/content/icons-dark-magic
+Ability icons - two packs:
 
-Support the author: https://www.patreon.com/cethiel
+1. "colored ability icons" (the old Ancient Beast set) - PRIMARY
+   License: CC-BY-SA 3.0
+   Source: https://opengameart.org/content/colored-ability-icons
+   Attribution: Ancient Beast project http://AncientBeast.com
+                random223 http://random223.deviantart.com
+   Files: old Ancient Beast icons/*.jpg (see that folder's license.txt)
+
+2. "Icons - Dark Magic" by Cethiel - fallback
+   License: CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/)
+   Source: https://opengameart.org/content/icons-dark-magic
+   Support the author: https://www.patreon.com/cethiel

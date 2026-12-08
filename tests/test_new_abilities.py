@@ -390,6 +390,12 @@ def test_ricochet_chain_flies_end_to_end():
         dealt_log.append((target['id'], dmg))
         return dmg
     game._apply_typed_attack = fake_apply
+    # deterministic hits: hit_chance clamps to 95%, so ~5% of shots would
+    # miss and make this integration flaky
+    import systems.combat as combat_mod
+    hit_patch = mock.patch.object(combat_mod, 'hit_chance',
+                                  lambda acc, eva: 1.0)
+    hit_patch.start()
 
     with mock.patch.object(game_mod.rl, 'get_mouse_x', lambda: 0), \
          mock.patch.object(game_mod.rl, 'get_mouse_y', lambda: 0), \
@@ -420,6 +426,7 @@ def test_ricochet_chain_flies_end_to_end():
         game._bullets = live
         if not game._bullets:
             break
+    hit_patch.stop()
     # primary + two hops, damage falling off 0.7 per hop
     healths = [z['health'] for z in game.zombies]
     assert healths[0] < 50, 'primary victim took the shot'
