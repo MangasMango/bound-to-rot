@@ -71,9 +71,14 @@ class InputMixin:
         self.audio.set_music_volume(s.music_volume / 100.0)
         self.audio.tick(dt)
         # MP lobby tick (issue #114): the host/guest lobby screens drive
-        # the session from the game loop (polls, full_sync handoff)
+        # the session from the game loop (polls, full_sync handoff); a
+        # dead guest in the hub keeps draining the transport so the
+        # receive queue cannot grow unbounded
         if getattr(self, 'mp', None) is not None and self.state in (
                 'mp_host_lobby', 'mp_guest_wait'):
+            self._mp_tick(dt)
+        elif getattr(self, 'mp', None) is not None \
+                and self.mp.role == 'guest' and self.mp.local_dead:
             self._mp_tick(dt)
         # Notification/effect timers tick in EVERY state - the hub runs
         # _update_hub, not _update_game, so a death notice (or the frozen

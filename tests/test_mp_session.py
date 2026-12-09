@@ -192,3 +192,59 @@ class SessionGameFlowTests(unittest.TestCase):
         self.assertEqual(av['hp'], av['max_hp'])
         self.assertEqual((av['x'], av['y']), (5.0, 5.0))   # at the party
         self.assertFalse(host.session.players['p2']['dead'])
+
+
+class SessionPolishTests(unittest.TestCase):
+    """Phase E polish: ping RTT, avatar-death events, host-left teardown."""
+
+    def _pair_started(self):
+        relay = LocalRelay()
+        host = MpSession('host', relay.connect(), 'p1', 'Host', 'fighter',
+                         12, _stats())
+        guest = MpSession('guest', relay.connect(), 'p2', 'Svali', 'knight',
+                          10, _stats())
+        host.start_host()
+        guest.start_join(host.lobby_code)
+        host.poll_lobby()
+        guest.poll_lobby()
+        host.begin_game()
+        host.add_guest('p2', 'Svali', 'knight', 10, _stats())
+        cap = _capture()
+        host.capture(cap)
+        host.send_full_sync()
+        guest.guest_tick(0.016)
+        return host, guest
+
+    def test_ping_round_trip_sets_rtt(self):
+        import time as _time
+        host, guest = self._pair_started()
+        probe_ts = _time.perf_counter() - 0.023
+        host.net.send({'t': 'ping', 'ts': probe_ts})
+        # the host echoes every ping verbatim as pong; the RTT is the
+        # real wall-clock round trip of the loopback (> 0, < 1s)
+        host.host_tick()
+        guest.guest_tick(0.016)
+        self.assertGreater(guest.ping_ms, 0.0)
+        self.assertLess(guest.ping_ms, 1000.0)
+
+    def test_avatar_death_broadcasts_once_then_rejoin_respawns(self):
+        host, guest = self._pair_started()
+        av = host.guest_avatar('p2')
+        av['hp'] = 0.0
+        host.capture(_capture())
+        events = host.host_tick()
+        deaths = [e for e in events if e.get('kind') == 'death']
+        self.assertEqual(len(deaths), 1)
+        self.assertEqual(deaths[0]['pid'], 'p2')
+        # a second tick does not repeat the death
+        host.capture(_capture())
+        self.assertEqual(
+            [e for e in host.host_tick() if e.get('kind') == 'death'], [])
+        # rejoin respawn: the guest (via its hub flow) sends the rejoin
+        # intent and the host respawns the avatar at the party position
+        host.capture(_capture())
+        guest.set_local_intent({'t': 'rejoin'})
+        guest.guest_tick(0.05)
+        host.host_tick()
+        self.assertEqual(av['hp'], av['max_hp'])
+        self.assertFalse(host.session.players['p2']['dead'])

@@ -351,6 +351,11 @@ class AnimaFlowMixin:
             _prog.save_anima_data(self.char.id, snapshot)
 
         def _exit_anima(self, destination='hub'):
+            # MP (issue #114): the host leaving the delve ends it for the
+            # whole party - guests tear down to their own hubs
+            if getattr(self, 'mp', None) is not None \
+                    and self.mp.role == 'host' and self.mp.started:
+                self.mp.net.send({'t': 'event', 'kind': 'host_left'})
             self._close_anima_anima_panel()
             self.raid_running = False
             # Save anima state so we can resume later. The snapshot is a deep copy

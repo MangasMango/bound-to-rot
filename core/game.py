@@ -1193,6 +1193,13 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
             # Chart modal "RETURN TO HUB": bank the anima snapshot, then leave.
             self._exit_anima()
         elif sig == 'enter_anima':
+            # MP guest (issue #114): re-entering from the hub rejoins the
+            # party instead of generating a local delve
+            if self.mp is not None and self.mp.role == 'guest' \
+                    and getattr(self.mp, 'local_dead', False):
+                self.mp.net.send({'t': 'rejoin', 'pid': self.mp.local_pid})
+                self.mp.set_local_intent(None)
+                return
             self._enter_anima()
         elif sig == 'resume':
             pre = getattr(self, '_pre_pause_state', STATE_PLAYING)
@@ -3059,6 +3066,9 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
     def _mp_tick(self, dt):
         """Drive the MP session for this tick, both roles."""
         mp = self.mp
+        if not mp.net.connected:
+            self._mp_teardown('connection lost')
+            return
         if mp.role == 'host':
             mp.capture(self._mp_capture(dt))
             for ev in mp.host_tick():
@@ -3066,6 +3076,16 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         else:
             for ev in mp.guest_tick(dt):
                 self._mp_guest_event(ev)
+                if ev.get('kind') == 'host_left':
+                    self._mp_teardown('the host left the delve')
+                    return
+                if ev.get('kind') == 'death' \
+                        and ev.get('pid') == mp.local_pid \
+                        and not mp.local_dead:
+                    mp.local_dead = True
+                    self._log_combat('You died - re-enter the Anima '
+                                     'from the hub to rejoin', 'kill')
+                    self._enter_hub()
 
     def _mp_host_event(self, ev):
         """Events the host produced this tick (chat, pickups, rejoin)."""
@@ -3080,6 +3100,8 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         """Events the guest received: shared-XP kills, combat fx, chat,
         pickups (trust-based client saves per the standing rulings)."""
         kind = ev.get('kind')
+        if kind == 'kill' and getattr(self.mp, 'local_dead', False):
+            return   # a dead player earns nothing while in the hub
         if kind == 'kill':
             gained = self.mp.guest_grant_shared_xp(ev, self.char)
             if gained:
@@ -3112,8 +3134,22 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
             self._chat_log.append(
                 (f'<{ev.get("name", "?")}> {ev.get("msg", "")}', '',
                  rl.get_time()))
+        elif kind == 'rejoin' and ev.get('pid') == self.mp.local_pid:
+            # the host respawned us at the party: back into the delve
+            self.mp.local_dead = False
+            self._enter_anima_view_from_party()
+        elif kind == 'host_left':
+            pass   # handled by the tick teardown
         elif kind == 'enemy_dead':
             pass   # corpse handling is the renderer's business
+
+    def _enter_anima_view_from_party(self):
+        """Guest re-entry: reopen the delve view with the world already
+        streaming from the host."""
+        self.mp.local_dead = False
+        self._mp_apply_world()
+        self.state = STATE_PLAYING
+        self.raid_running = True
 
     def _mp_begin_session(self, role):
         """Open the MP session for the launching character (issue #114).
@@ -3197,6 +3233,18 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 self.click_marker = {'col': tile_col, 'row': tile_row,
                                      'timer': 0.6}
                 self._flash_hud('move')
+        # left-click attack: the intent carries the cursor's world point;
+        # the host resolves it against the enemy nearest that point
+        if rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_LEFT) \
+                and not self._hud_over_action(rl.get_mouse_x(),
+                                              rl.get_mouse_y()):
+            mx, my = rl.get_mouse_x(), rl.get_mouse_y()
+            tile_col, tile_row = self.iso.screen_to_world(
+                mx, my, rl.get_screen_width(), rl.get_screen_height())
+            self.player_state = 'attack'
+            self._flash_hud('attack')
+            self.mp.set_local_intent(
+                {'t': 'attack', 'tx': tile_col, 'ty': tile_row})
         dx = dy = 0.0
         if self.dest_col is not None:
             ddx, ddy = self.dest_col - self.px, self.dest_row - self.py
@@ -3205,9 +3253,16 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 dx, dy = ddx / dist, ddy / dist
             else:
                 self.dest_col = self.dest_row = None
-        self.mp.set_local_intent(
-            None if dx == 0.0 and dy == 0.0 else
-            {'t': 'move', 'dx': dx, 'dy': dy})
+        move_intent = (None if dx == 0.0 and dy == 0.0
+                       else {'t': 'move', 'dx': dx, 'dy': dy})
+        if move_intent is not None:
+            self.mp.set_local_intent(move_intent)
+
+    def _mp_teardown(self, reason: str):
+        """The session ended (host left / connection lost): back to the
+        hub with a combat-log notice."""
+        self._log_combat(f'Multiplayer: {reason}', 'info')
+        self.mp = None
 
     def _mp_start_host(self):
         """Menu action: become a relay host (lobby until Start)."""

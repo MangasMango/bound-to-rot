@@ -74,6 +74,9 @@ class MpSession:
             self._send_timer = 0.0
             self._local_intent = None
         self.chat_out = []           # chat lines for the console
+        self.ping_ms = 0.0
+        self._ping_ts = None         # outstanding probe timestamp
+        self._ping_timer = 0.0
 
     # ── lobby ────────────────────────────────────────────────────────────
 
@@ -122,6 +125,9 @@ class MpSession:
         events = []
         for msg in self.net.poll():
             t = msg.get('t')
+            if t == 'ping':
+                self.net.send({'t': 'pong', 'ts': msg.get('ts', 0)})
+                continue
             if t in ('move', 'attack', 'pick', 'rejoin'):
                 self.session.queue_intent(msg.get('pid'), msg)
             elif t == 'chat':
@@ -143,6 +149,13 @@ class MpSession:
         self._dt_hint = max(0.001, float(capture.get('dt', 0.033)))
         for pid, intent in self.session.drain_intents():
             self._apply_intent(pid, intent, capture, events)
+        # guest avatar deaths broadcast once (the guest returns to its
+        # hub and rejoins through the party - no permadeath)
+        for pid, av in self.avatars.items():
+            if av['hp'] <= 0 and not self.session.players.get(
+                    pid, {}).get('dead'):
+                self.session.set_dead(pid, True)
+                events.append({'t': 'event', 'kind': 'death', 'pid': pid})
 
         players = self.session.player_states(capture.get('positions', {}))
         if not self.started:
@@ -285,7 +298,9 @@ class MpSession:
         out = []
         for msg in self.net.poll():
             t = msg.get('t')
-            if t == 'full_sync':
+            if t == 'pong':
+                self.note_pong(msg.get('ts', 0))
+            elif t == 'full_sync':
                 self.guest_start(msg)
             elif t == 'delta':
                 out.extend(apply_delta(self.world or {}, msg))
@@ -303,7 +318,22 @@ class MpSession:
             if intent is not None:
                 intent = {'pid': self.local_pid, **intent}
                 self.net.send(intent)
+        # ping probe every 2s (polish: the HUD shows the RTT)
+        self._ping_timer -= dt
+        if self._ping_timer <= 0:
+            self._ping_timer = 2.0
+            if self._ping_ts is None:
+                import time as _time
+                self._ping_ts = _time.perf_counter()
+                self.net.send({'t': 'ping', 'ts': self._ping_ts})
         return out
+
+    def note_pong(self, ts):
+        """A pong landed: turn the probe timestamp into a round-trip ms."""
+        import time as _time
+        if self._ping_ts is not None:
+            self.ping_ms = max(0.0, (_time.perf_counter() - float(ts)) * 1000.0)
+            self._ping_ts = None
 
     def set_local_intent(self, intent):
         self._local_intent = intent

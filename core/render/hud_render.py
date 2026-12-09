@@ -667,6 +667,16 @@ class HudRenderMixin:
         # ── enemy hover / combat info (top center) ────────────────────
         self._draw_enemy_hover_info(cw, ch, scale_font, scale_px, PAD, ui)
 
+        # MP ping (issue #114): small readout when a session is live
+        if getattr(self, 'mp', None) is not None and self.mp.started:
+            pfs = scale_font(13)
+            ping = f'PING {self.mp.ping_ms:.0f}ms'
+            rl.draw_rectangle(cw // 2 + 180, scale_px(8),
+                              fonts.measure(ping, pfs) + scale_px(8),
+                              pfs + scale_px(4), rl.Color(0, 0, 0, 140))
+            fonts.draw(ping, cw // 2 + 180 + scale_px(4), scale_px(10),
+                       pfs, rl.Color(140, 200, 255, 220))
+
         # ── top-left: character info ────────────────────────────────────
         ci_x = PAD
         ci_y = PAD
