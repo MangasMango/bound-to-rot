@@ -672,6 +672,8 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
 
         # Player sprites - keyed by looks
         self._player_sprites = {}   # looks -> {'idle': spr, 'walk': spr, 'attack': spr}
+        self.mp = None              # MpSession (issue #114 MP milestone 1)
+        self._mp_kill_events = []   # monster levels awaiting the shared-XP broadcast
 
         # World prop sprites
         self._pulse_tex            = None
@@ -1176,6 +1178,12 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
 
     def _handle_signal(self, sig):
         if sig == 'start_solo':
+            # MP (issue #114): a pending host/join role opens the session
+            # and routes to the lobby instead of the solo flow
+            mp_role = getattr(self, '_mp_pending_role', None)
+            if mp_role:
+                self._mp_begin_session(mp_role)
+                return
             self._start_loading()
         elif sig == 'start_game':
             self._enter_hub()
@@ -1743,6 +1751,11 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
     def _update_game(self, dt):
         cw = rl.get_screen_width()
         ch = rl.get_screen_height()
+        if self.mp is not None:
+            self._mp_tick(dt)
+            if self.mp.role == 'guest' and self.mp.started:
+                self._mp_guest_game_update(dt)
+                return   # the guest renders the HOST's world; no local sim
 
         # ── raid timer & wave escalation ─────────────────────────────
         if self.raid_running:
@@ -2981,6 +2994,21 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 self._shake_intensity    = max(self._shake_intensity, 6.0)
 
         self._award_kill_xp(enemy)
+        # shared XP (owner ruling 2026-12-04): the host queues every kill
+        # so the whole party earns it; guests get paid via host events
+        if getattr(self, 'mp', None) is not None \
+                and self.mp.role == 'host':
+            import core.anima_gen as _ag
+            lvl = None
+            if enemy is not None:
+                try:
+                    lvl = float(enemy.get('level'))
+                except (TypeError, ValueError):
+                    lvl = None
+            if lvl is None:
+                lvl = _ag.effective_level(
+                    (self._anima or {}).get('depth', 1))
+            self._mp_kill_events.append(lvl)
 
     def _award_kill_xp(self, enemy=None):
         """Depth-scaled XP for a kill (issue #31): monster level from the
@@ -3000,6 +3028,217 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         gained = xp.grant_xp(self.char, award)
         if gained:
             self._on_level_up(gained)
+
+    # ── multiplayer (issue #114, milestone 1 - relay co-op) ─────────────
+
+    def _mp_capture(self, dt):
+        """Build the host's per-tick capture: the shared world + party,
+        all JSON-safe for mp_session/mp_host builders."""
+        positions = {'p1': (self.px, self.py, self.stats['health'],
+                            self.stats['max_health'], self.player_facing,
+                            self.player_state, 0)}
+        if self.mp.role == 'host':
+            for pid, av in self.mp.avatars.items():
+                rec = self.mp.session.players.get(pid, {})
+                positions[pid] = (av['x'], av['y'], av['hp'], av['max_hp'],
+                                  'S', 'idle', 0)
+        return {
+            'depth': (self._anima or {}).get('depth', 1),
+            'map': self.map,
+            'map_seed': (self._anima or {}).get('seed', 0),
+            'chart_graph': ((self._anima or {}).get('chart') or {}).get(
+                'graph', {}),
+            'zombies': self.zombies,
+            'ground_items': [],
+            'positions': positions,
+            'my_pos': (self.px, self.py),
+            'kill_events': list(self._mp_kill_events),
+            'dt': dt,
+        }
+
+    def _mp_tick(self, dt):
+        """Drive the MP session for this tick, both roles."""
+        mp = self.mp
+        if mp.role == 'host':
+            mp.capture(self._mp_capture(dt))
+            for ev in mp.host_tick():
+                self._mp_host_event(ev)
+        else:
+            for ev in mp.guest_tick(dt):
+                self._mp_guest_event(ev)
+
+    def _mp_host_event(self, ev):
+        """Events the host produced this tick (chat, pickups, rejoin)."""
+        if ev.get('t') == 'chat':
+            self._chat_log.append(
+                (f'<{ev.get("name", "?")}> {ev.get("msg", "")}', '',
+                 rl.get_time()))
+        elif ev.get('kind') == 'pickup':
+            self._log_combat(f"{ev.get('by')} picked up an item", 'info')
+
+    def _mp_guest_event(self, ev):
+        """Events the guest received: shared-XP kills, combat fx, chat,
+        pickups (trust-based client saves per the standing rulings)."""
+        kind = ev.get('kind')
+        if kind == 'kill':
+            gained = self.mp.guest_grant_shared_xp(ev, self.char)
+            if gained:
+                self._on_level_up(gained)
+                self._log_combat(f'Shared XP +{ev.get("awards", [[]])[0][1] if ev.get("awards") else 0}', 'info')
+        elif kind == 'combat':
+            target = self.mp.world.get('enemies', {}).get(
+                str(ev.get('target', '')))
+            dmg = int(ev.get('dmg', 0))
+            if target is not None:
+                if dmg <= 0:
+                    self._spawn_dmg_number(target['x'], target['y'], 0,
+                                           color=rl.Color(180, 180, 180, 200))
+                else:
+                    self._spawn_hit_vfx(target['x'], target['y'])
+                    self._spawn_dmg_number(target['x'], target['y'], dmg,
+                                           color=rl.Color(255, 230, 50, 255)
+                                           if ev.get('fx') == 'crit'
+                                           else rl.WHITE,
+                                           crit=ev.get('fx') == 'crit')
+        elif kind == 'pickup':
+            payload = ev.get('payload') or {}
+            item_id = payload.get('item', 'heart')
+            count = int(payload.get('count', 1))
+            from systems.items import grid_auto_place
+            if grid_auto_place(self.inventory['grid'], item_id, count,
+                               cols=INV_COLS, rows=INV_ROWS):
+                self._log_combat(f'Picked up {count}x {item_id}', 'info')
+        elif ev.get('t') == 'chat':
+            self._chat_log.append(
+                (f'<{ev.get("name", "?")}> {ev.get("msg", "")}', '',
+                 rl.get_time()))
+        elif kind == 'enemy_dead':
+            pass   # corpse handling is the renderer's business
+
+    def _mp_begin_session(self, role):
+        """Open the MP session for the launching character (issue #114).
+        Host: lobby state (code shown, Start = enter the anima). Guest:
+        join-wait state (full_sync opens the party delve)."""
+        from mp_session import MpSession
+        from net_client import NetClient, relay_url
+        menu = self.menu_sys
+        pending = getattr(menu, '_mp_pending_role', None) or role
+        menu._mp_pending_role = None
+        code = getattr(menu, '_mp_room_code', '')
+        snap = {'accuracy': self.stats.get('accuracy', 100),
+                'attack_damage': 10.0 * self.stats.get(
+                    'attack_damage_mult', 1.0),
+                'crit_chance': self.stats.get('_crit_chance', 0.0),
+                'max_hp': self.stats.get('max_health', 100)}
+        self.mp = MpSession(role, NetClient(relay_url()),
+                            'p1' if role == 'host' else 'p2',
+                            self.char.name, self.char.looks,
+                            self.char.level, snap)
+        if role == 'host':
+            self.mp.start_host()
+            self.state = 'mp_host_lobby'
+            from systems import chat as _chat
+        else:
+            self.mp.start_join(code)
+            self.state = 'mp_guest_wait'
+
+    def _mp_apply_world(self):
+        """Guest: project the received world view onto the local game
+        state so the normal renderer draws the host's delve."""
+        world = self.mp.world
+        if world is None:
+            return
+        if world.get('map') is not None:
+            self.map = world['map']
+        self._anima = self._anima or {
+            'depth': world.get('depth', 1), 'state': 'ready',
+            'chart': world.get('chart_graph') and
+                     {'graph': world['chart_graph']},
+            'pulse_x': 0, 'pulse_y': 0, 'dark_timer': 0.0,
+        }
+        self._anima['depth'] = world.get('depth', 1)
+        # enemies: the host's world, projected into zombie dicts the
+        # renderer already understands
+        zs = []
+        for brief in world.get('enemies', {}).values():
+            zs.append({
+                'id': brief.get('id', ''), 'enemy_type': brief.get(
+                    'type', 'skeleton'),
+                'x': brief.get('x', 0.0), 'y': brief.get('y', 0.0),
+                'health': brief.get('hp', 0),
+                'max_health': brief.get('max_hp', 1),
+                'state': brief.get('state', 'idle'),
+                'accuracy': 100, 'evasion': 20, 'frame': 0,
+                'anim_timer': 0.0, 'facing_x': 1.0, 'facing_y': 0.0,
+            })
+        self.zombies = zs
+        # the local player is HOST-simulated: snap to our own pid state
+        for p in world.get('players', []):
+            if p.get('pid') == self.mp.local_pid:
+                self.px, self.py = float(p.get('x', 0.0)), float(p.get('y', 0.0))
+                self.player_facing = p.get('facing', 'S')
+                self.player_state = ('walk' if p.get('anim') == 'run'
+                                     else 'idle')
+
+    def _mp_guest_game_update(self, dt):
+        """The guest's lean in-game loop: MP tick, input → intents, own
+        avatar snapped from host states. NO local combat/AI/anima sim."""
+        self.anim_time += dt
+        for ev in self.mp.guest_tick(dt):
+            self._mp_guest_event(ev)
+        self._mp_apply_world()
+
+        # input: right-click sets a move destination, the intent follows it
+        if rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_RIGHT):
+            mx, my = rl.get_mouse_x(), rl.get_mouse_y()
+            tile_col, tile_row = self.iso.screen_to_world(mx, my, rl.get_screen_width(), rl.get_screen_height())
+            if math.hypot(tile_col - self.px, tile_row - self.py) >= 0.1:
+                self.dest_col, self.dest_row = tile_col, tile_row
+                self.click_marker = {'col': tile_col, 'row': tile_row,
+                                     'timer': 0.6}
+                self._flash_hud('move')
+        dx = dy = 0.0
+        if self.dest_col is not None:
+            ddx, ddy = self.dest_col - self.px, self.dest_row - self.py
+            dist = math.hypot(ddx, ddy)
+            if dist > 0.3:
+                dx, dy = ddx / dist, ddy / dist
+            else:
+                self.dest_col = self.dest_row = None
+        self.mp.set_local_intent(
+            None if dx == 0.0 and dy == 0.0 else
+            {'t': 'move', 'dx': dx, 'dy': dy})
+
+    def _mp_start_host(self):
+        """Menu action: become a relay host (lobby until Start)."""
+        from mp_session import MpSession
+        from net_client import relay_url
+        self.mp = MpSession(
+            'host', __import__('net_client').NetClient(relay_url()),
+            'p1', self.char.name, self.char.looks, self.char.level,
+            {'accuracy': self.stats['accuracy'],
+             'attack_damage': self.stats.get('attack_damage_mult', 1.0)
+                              * 10.0,
+             'crit_chance': self.stats.get('_crit_chance', 0.0),
+             'max_hp': self.stats['max_health']})
+        self.mp.start_host()
+        self._prev = 'main'
+        self.state = 'mp_host'
+
+    def _mp_start_join(self, code):
+        from mp_session import MpSession
+        from net_client import relay_url
+        self.mp = MpSession(
+            'guest', __import__('net_client').NetClient(relay_url()),
+            'p2', self.char.name, self.char.looks, self.char.level,
+            {'accuracy': self.stats['accuracy'],
+             'attack_damage': self.stats.get('attack_damage_mult', 1.0)
+                              * 10.0,
+             'crit_chance': self.stats.get('_crit_chance', 0.0),
+             'max_hp': self.stats['max_health']})
+        self.mp.start_join(code)
+        self._prev = 'main'
+        self.state = 'mp_join'
 
     def _on_level_up(self, gained: int):
         """Level-up juice + recalc: +1 attribute point per level (issue #31).
@@ -3529,7 +3768,10 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         # diagnostics (/dmg /inv_layout /zoom /record /help /weather /pp)
         # stay ungated - they are QA tools, not advantages. Future hook:
         # multiplayer sessions must treat every char as cheats-off.
-        if command in CHEAT_COMMANDS and not self.char.cheats:
+        # multiplayer (owner ruling): cheats are forced off for every
+        # character, regardless of the creation-time opt-in
+        mp_active = getattr(self, 'mp', None) is not None
+        if command in CHEAT_COMMANDS and (not self.char.cheats or mp_active):
             output = ('Cheats are disabled for this character '
                       '(chosen at character creation)')
             self._chat_log.append((f'> {raw}', output, time.perf_counter()))

@@ -70,6 +70,11 @@ class InputMixin:
         self.audio.set_sfx_volume(s.volume / 100.0)
         self.audio.set_music_volume(s.music_volume / 100.0)
         self.audio.tick(dt)
+        # MP lobby tick (issue #114): the host/guest lobby screens drive
+        # the session from the game loop (polls, full_sync handoff)
+        if getattr(self, 'mp', None) is not None and self.state in (
+                'mp_host_lobby', 'mp_guest_wait'):
+            self._mp_tick(dt)
         # Notification/effect timers tick in EVERY state - the hub runs
         # _update_hub, not _update_game, so a death notice (or the frozen
         # hit-flash shader from the killing blow) would never fade there
@@ -407,8 +412,15 @@ class InputMixin:
         if not cmd:
             return
         if not cmd.startswith('/'):
-            # a plain chat line - shown, never executed
-            self._chat_log.append((f'<You> {cmd}', '', time.perf_counter()))
+            # a plain chat line - shown, never executed; in MP it relays
+            # through the host to every party member (issue #114)
+            if getattr(self, 'mp', None) is not None and self.mp.started:
+                self.mp.send_chat(cmd)
+                self._chat_log.append((f'<You> {cmd}', '',
+                                       time.perf_counter()))
+            else:
+                self._chat_log.append((f'<You> {cmd}', '',
+                                       time.perf_counter()))
             if len(self._chat_log) > CHAT_LOG_CAP:
                 self._chat_log = self._chat_log[-CHAT_LOG_CAP:]
             return

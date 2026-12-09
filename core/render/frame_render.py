@@ -67,6 +67,15 @@ def _outline_color(hit_flash: float):
 
 
 class FrameRenderMixin:
+    def _mp_remote_states(self):
+        """The other party members' render states: host reads its session
+        bookkeeping, guests read interpolated host snapshots."""
+        if self.mp.role == 'host':
+            return self.mp.session.player_states({
+                pid: (av['x'], av['y'], av['hp'], av['max_hp'], 'S', 'idle', 0)
+                for pid, av in self.mp.avatars.items()})
+        return self.mp.remote_states()
+
     def draw(self):
         self._draw_frame()
     def _draw_frame(self):
@@ -216,6 +225,35 @@ class FrameRenderMixin:
             'actor':     True,
             'big_art':   True,      # legacy character canvas keeps ENTITY_BASE size
         })
+
+        # ── remote party members (issue #114): host-simulated avatars on
+        # the host, interpolated host states on guests - same entity shape
+        # as the local player, drawn from the same vessel spritesheets ──
+        if self.mp is not None:
+            for rs in self._mp_remote_states():
+                if rs.get('pid') == self.mp.local_pid or rs.get('dead'):
+                    continue
+                sprs = self._player_sprites.get(rs.get('vessel', 'fighter'),
+                                self._player_sprites.get('fighter', {}))
+                anim = rs.get('anim', 'idle')
+                spr = sprs.get('walk' if anim == 'run' else
+                               (sprs.get(anim) or sprs.get('idle')))
+                entities.append({
+                    'col':       rs.get('x', 0.0),
+                    'row':       rs.get('y', 0.0),
+                    'sprite':    spr,
+                    'direction': rs.get('facing', 'S'),
+                    'time':      self.anim_time,
+                    'idle':      anim == 'idle',
+                    'scale':     1,
+                    'tint':      _dim(rl.WHITE),
+                    'shadow':    True,
+                    'hl_scale':  1,
+                    'mm_col':    rl.Color(120, 200, 255, 255),
+                    'actor':     True,
+                    'big_art':   True,
+                    'name_tag':  rs.get('name', '?'),
+                })
 
         # ── pulse (anima crawler) ─────────────────────────────────────
         if self._anima is not None and self._pulse_tex is not None:

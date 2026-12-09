@@ -472,6 +472,11 @@ class MenuSystem:
         self._char_sel_idx    = 0    # keyboard nav index for character select
         self._settings_tab    = 0    # 0=audio 1=graphics 2=controls
         self._paused_sel_idx = 0    # D2-style keyboard nav in pause menu
+        # Multiplayer (issue #114): pending role + room code typed in the
+        # join screen, consumed by the game when a character launches
+        self._mp_pending_role = None
+        self._mp_room_code   = ''
+        self._mp_code_input  = None
         # Keybinding UI state (issue #14): capture flow + keybinds.json boot
         _keybinds.load()
         self._kb_capture      = None   # action_id awaiting a key press
@@ -709,6 +714,9 @@ class MenuSystem:
                 self._confirm_quit = True
             elif action == 'play':
                 self.state = 'play'
+            elif action == 'mp':
+                self._prev = 'main'
+                self.state = 'mp_menu'
 
     def _draw_menu_background(self, cw: int, ch: int):
         """Full-screen menu backdrop: the main-menu artwork, or a dark fill."""
@@ -820,6 +828,9 @@ class MenuSystem:
                     self._confirm_quit = True
                 elif _ == 'play':
                     self.state = 'play'
+                elif _ == 'mp':
+                    self._prev = 'main'
+                    self.state = 'mp_menu'
 
         version = _game_version()
         if version:
@@ -839,6 +850,165 @@ class MenuSystem:
         # compares before the handler runs and _last_state catches up at
         # the end of the same tick) - sync the cursor here (issue #69)
         self._sync_char_cursor()
+
+    # ── MULTIPLAYER (issue #114, milestone 1 - relay co-op) ───────────
+
+    def _mp_start_host(self):
+        """Lobby as host: pick a character, then the lobby shows the room
+        code and launching the delve starts the party."""
+        self._mp_pending_role = 'host'
+        self._prev = 'main'
+        self.state = 'characters'
+        self._sync_char_cursor()
+
+    def _mp_start_join(self):
+        self._mp_pending_role = 'join'
+        self._prev = 'main'
+        self.state = 'characters'
+        self._sync_char_cursor()
+
+    def _u_mp_menu(self, _dt):
+        if self._ck_esc.pressed(rl.KEY_ESCAPE):
+            self.state = 'main'
+
+    def _d_mp_menu(self, cw: int, ch: int):
+        self._draw_menu_background(cw, ch)
+        left, right = gui_kit.board_page(cw, ch)
+        fonts.draw('Multiplayer', left.x + 24, left.y + 22, 26, rl.WHITE)
+        fonts.draw('Relay co-op: the host runs the delve,',
+                   left.x + 24, left.y + 62, 14, gui_kit.MUTED)
+        fonts.draw('friends join with a room code.',
+                   left.x + 24, left.y + 80, 14, gui_kit.MUTED)
+
+        pad = 24
+        items = [('Host Game', 'host'), ('Join Game', 'join')]
+        by = left.y + 120
+        for label, act in items:
+            r = rl.Rectangle(left.x + pad, by, left.width - 2 * pad, 48)
+            if _btn(r, label, 20, wood=True):
+                self._prev = 'mp_menu'
+                if act == 'host':
+                    self._mp_start_host()
+                else:
+                    self._mp_room_code = ''
+                    self._mp_code_input = _TextInput(4)
+                    self.state = 'mp_join_code'
+                return
+            by += 58
+        back_r = rl.Rectangle(left.x + pad, by + 10, 120, 40)
+        if _btn(back_r, '< Back', 20, wood=True):
+            self.state = 'main'
+
+    def _u_mp_join_code(self, _dt):
+        """Type the 4-char room code; Enter commits it (the game opens
+        the session once a character is picked)."""
+        self._mp_code_input.update()
+        if self._ck_esc.pressed(rl.KEY_ESCAPE):
+            self.state = 'characters'
+            return
+        if self._ck_enter.pressed(rl.KEY_ENTER):
+            code = self._mp_code_input.buf.strip().upper()
+            if len(code) == 4:
+                self._mp_room_code = code
+                self.state = 'characters'
+
+    def _d_mp_join_code(self, cw: int, ch: int):
+        self._draw_menu_background(cw, ch)
+        left, right = gui_kit.board_page(cw, ch)
+        fonts.draw('Join Game', left.x + 24, left.y + 22, 26, rl.WHITE)
+        fonts.draw('Type the 4-character room code from your host:',
+                   left.x + 24, left.y + 62, 14, gui_kit.MUTED)
+        box = rl.Rectangle(left.x + 24, left.y + 92, 220, 40)
+        hv = _hov(box)
+        rl.draw_rectangle_rec(box, _c(0x11, 0x11, 0x11, 220))
+        rl.draw_rectangle_lines_ex(box, 1,
+                                   gui_kit.GOLD if hv else gui_kit.MUTED)
+        shown = self._mp_code_input.buf + (
+            '|' if int(rl.get_time() * 2) % 2 == 0 else '')
+        fonts.draw(shown.upper(), int(box.x + 10), int(box.y + 8), 22,
+                   rl.WHITE)
+        fonts.draw('Enter to confirm - Esc to cancel', left.x + 24,
+                   left.y + 146, 12, gui_kit.MUTED)
+
+    def _u_mp_host_lobby(self, _dt):
+        self._u_mp_lobby(_dt)
+
+    def _d_mp_host_lobby(self, cw: int, ch: int):
+        self._d_mp_lobby(cw, ch)
+
+    def _u_mp_guest_wait(self, _dt):
+        """Guest join-wait: once the world arrives (full_sync), open the
+        party delve."""
+        mp = self._game_mp()
+        if mp is None:
+            self.state = 'main'
+            return
+        for ev in mp.poll_lobby():
+            if ev[0] == 'error':
+                self._clear_game_mp()
+                self.state = 'main'
+                return
+        if mp.started:
+            self.state = 'characters'   # the world is live: launch
+
+    def _d_mp_guest_wait(self, cw: int, ch: int):
+        self._draw_menu_background(cw, ch)
+        left, right = gui_kit.board_page(cw, ch)
+        fonts.draw('Joining...', left.x + 24, left.y + 22, 26, rl.WHITE)
+        fonts.draw('Waiting for the host to start the delve.',
+                   left.x + 24, left.y + 62, 14, gui_kit.MUTED)
+        if self._ck_esc.pressed(rl.KEY_ESCAPE):
+            mp = self._game_mp()
+            if mp is not None:
+                mp.net.disconnect()
+            self._clear_game_mp()
+            self.state = 'main'
+
+    def _u_mp_lobby(self, _dt):
+        """Host lobby: show the room code, wait for peers, launching the
+        delve starts the party."""
+        mp = self._game_mp()
+        if mp is None:
+            self.state = 'main'
+            return
+        for ev in mp.poll_lobby():
+            if ev[0] == 'peer_joined' and _audio_ref:
+                _audio_ref.ui_hover()
+        if self._ck_esc.pressed(rl.KEY_ESCAPE):
+            mp.net.disconnect()
+            self._clear_game_mp()
+            self.state = 'main'
+
+    def _d_mp_lobby(self, cw: int, ch: int):
+        self._draw_menu_background(cw, ch)
+        left, right = gui_kit.board_page(cw, ch)
+        mp = self._game_mp()
+        fonts.draw('Hosting', left.x + 24, left.y + 22, 26, rl.WHITE)
+        fonts.draw('Share this room code with your friends:',
+                   left.x + 24, left.y + 62, 14, gui_kit.MUTED)
+        code = mp.lobby_code or '....'
+        cw_code = fonts.measure(code, 42)
+        fonts.draw(code, int(left.x + (left.width - cw_code) / 2),
+                   left.y + 96, 42, gui_kit.GOLD)
+        n_players = len(mp.session.players) if mp.role == 'host' else 1
+        fonts.draw(f'{n_players} player(s) in the room', left.x + 24,
+                   left.y + 160, 14, gui_kit.MUTED)
+        fonts.draw('Launch the delve (Play) to start the party -',
+                   left.x + 24, left.y + left.height - 76, 13, gui_kit.MUTED)
+        fonts.draw('guests spawn at your party node.', left.x + 24,
+                   left.y + left.height - 58, 13, gui_kit.MUTED)
+        fonts.draw('Esc: cancel', left.x + 24, left.y + left.height - 30,
+                   12, gui_kit.MUTED)
+
+    def _game_mp(self):
+        """The live MpSession from the game object, when one exists."""
+        game = getattr(self, 'game', None)
+        return getattr(game, 'mp', None)
+
+    def _clear_game_mp(self):
+        game = getattr(self, 'game', None)
+        if game is not None:
+            game.mp = None
 
     # ── CHARACTERS ────────────────────────────────────────────────────
 
