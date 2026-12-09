@@ -8,6 +8,7 @@ dependencies = [
     "numpy>=2.4.6",
     "pillow>=12.2.0",
     "raylib>=5.5.0",
+    "websockets>=12.0",
 ]
 
 [project.scripts]
