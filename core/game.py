@@ -666,6 +666,7 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
 
         # Menus
         self.menu_sys = MenuSystem(self.char_mgr)
+        self.menu_sys.game = self   # MP lobby screens read the session
 
         # Isometric renderer
         self.iso = IsoRenderer()
@@ -699,7 +700,7 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         self._save_notice_timer = 0.0
         self._inv_full_timer  = 0.0
         self._glint_effects   = []  # active: {'x','y','timer','color','scale','vel_x','vel_y'}
-        self._ambient         = ambient.AmbientParticles()   # delve smoke + dust (issue #17)
+        self._ambient         = ambient.AmbientParticles()   # anima smoke + dust (issue #17)
         self._flame_effects   = []  # active: {'x','y','timer','color'}
         self._glow_effects    = []  # active: {'x','y','timer','color','scale',
                                     # optional 'lift'} - 'lift' rides the effect
@@ -895,6 +896,15 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
 
     def _finish_loading(self):
         self._enter_hub()
+        # MP (issue #114): after the normal load, a pending session drops
+        # us into the lobby screens (menu state) instead of the hub flow
+        if getattr(self, '_mp_after_load', False):
+            self._mp_after_load = False
+            self.state = STATE_MENU     # the lobby is a menu screen
+            role = self.mp.role if self.mp is not None else 'host'
+            self.menu_sys.set_state(
+                'mp_host_lobby' if role == 'host' else 'mp_guest_wait',
+                prev='main')
 
     def _go_to_menu(self, sub='main'):
         self.state = STATE_MENU
@@ -1177,11 +1187,24 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 self._finish_loading()
 
     def _handle_signal(self, sig):
+        import mp_debug
+        if sig:
+            mp_debug.log('signal', str(sig),
+                         game_state=self.state,
+                         menu=getattr(self.menu_sys, 'state', '?'))
         if sig == 'start_solo':
-            # MP (issue #114): a pending host/join role opens the session
-            # and routes to the lobby instead of the solo flow
-            mp_role = getattr(self, '_mp_pending_role', None)
+            # MP (issue #114): a sticky launch context (set by the button
+            # handlers) OR a pending role OR an already-attached session
+            # all divert this to MP. A stale solo signal must NEVER reach
+            # the loading path once an MP flow has begun.
+            mp_role = (getattr(self, '_mp_launch_context', None)
+                       or getattr(self.menu_sys, '_mp_pending_role', None)
+                       or ('guest' if getattr(self, 'mp', None) is not None
+                           else None))
             if mp_role:
+                mp_debug.log('divert', 'start_solo -> MP', role=mp_role)
+                self._mp_launch_context = None
+                self.menu_sys._mp_pending_role = None
                 self._mp_begin_session(mp_role)
                 return
             self._start_loading()
@@ -1194,7 +1217,7 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
             self._exit_anima()
         elif sig == 'enter_anima':
             # MP guest (issue #114): re-entering from the hub rejoins the
-            # party instead of generating a local delve
+            # party instead of generating a local anima
             if self.mp is not None and self.mp.role == 'guest' \
                     and getattr(self.mp, 'local_dead', False):
                 self.mp.net.send({'t': 'rejoin', 'pid': self.mp.local_pid})
@@ -1255,21 +1278,21 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         """Death costs XP, not the character (issue #31, supersedes permadeath).
 
         Issue #48 (owner rulings 2026-11-17): no death screen - the player
-        goes straight to the hub, and the ANIMA SURVIVES death: the delve
+        goes straight to the hub, and the ANIMA SURVIVES death: the anima
         is banked exactly like a 'return to hub' (enemies, ground loot,
-        decor and node state persist) so re-entering resumes the delve
+        decor and node state persist) so re-entering resumes the anima
         where it stood. The XP penalty (ADR-006) is announced by a hub
         banner instead of an end screen."""
         import systems.xp as xp
         lost = xp.death_penalty(self.char)
-        # Bank the delve via the same path as 'return to hub' - this saves
+        # Bank the anima via the same path as 'return to hub' - this saves
         # the snapshot, clears live anima state + ambient particles, saves
         # the character and calls _enter_hub() (which sets hub music).
         self._exit_anima('hub')
         # DEATH IS A FULL REFILL POINT (owner ruling 2026-11-17, issue #48
         # follow-up): reset_stats preserves pools by design, so without an
         # explicit refill the player would stand in the hub - and resume
-        # the delve - at 0 HP and insta-die again. The revolver is also
+        # the anima - at 0 HP and insta-die again. The revolver is also
         # spun back to a full cylinder: death reloads you.
         self.stats['health'] = self.stats['max_health']
         self.stats['energy_shield'] = self.stats.get('max_energy_shield', 0.0)
@@ -1760,7 +1783,9 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         ch = rl.get_screen_height()
         if self.mp is not None:
             self._mp_tick(dt)
-            if self.mp.role == 'guest' and self.mp.started:
+            # the teardown above may have nulled the session this tick
+            if self.mp is not None and self.mp.role == 'guest' \
+                    and self.mp.started:
                 self._mp_guest_game_update(dt)
                 return   # the guest renders the HOST's world; no local sim
 
@@ -1954,7 +1979,7 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                         dt_gi['items'] = remaining_slots
                     self.drop_target = None
 
-        # ── ambient delve particles (issue #17): torch smoke + lit dust ──
+        # ── ambient anima particles (issue #17): torch smoke + lit dust ──
         ambient_sys = getattr(self, '_ambient', None)
         if self._anima is not None and ambient_sys is not None:
             torch_spots = [(d['x'], d['y']) for d in self._decor_items
@@ -2289,7 +2314,7 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         idx = 0
 
 
-        # issue #17: the delve should not feel empty - a sparse garnish
+        # issue #17: the anima should not feel empty - a sparse garnish
         for _ in range(_rnd.randint(10, 15)):
             if idx >= total:
                 break
@@ -3065,19 +3090,31 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
 
     def _mp_tick(self, dt):
         """Drive the MP session for this tick, both roles."""
+        import mp_debug
         mp = self.mp
-        if not mp.net.connected:
+        mp_debug.log('tick', mp.role,
+                     connected=int(bool(mp.net.connected)),
+                     lobby_ready=int(bool(mp.lobby_ready)),
+                     menu=getattr(self.menu_sys, 'state', '?'),
+                     game=self.state)
+        if not mp.net.connected and (mp.lobby_ready or mp.started):
+            # connected is False during the initial handshake - only a
+            # session that WAS live and dropped is a real disconnect
+            if mp.role == 'guest':
+                self.menu_sys._mp_join_error = 'connection to the relay lost'
             self._mp_teardown('connection lost')
             return
         if mp.role == 'host':
             mp.capture(self._mp_capture(dt))
             for ev in mp.host_tick():
+                mp_debug.log('wire', ev.get('t', ev.get('kind', 'event')))
                 self._mp_host_event(ev)
         else:
             for ev in mp.guest_tick(dt):
+                mp_debug.log('wire', ev.get('t', ev.get('kind', 'event')))
                 self._mp_guest_event(ev)
                 if ev.get('kind') == 'host_left':
-                    self._mp_teardown('the host left the delve')
+                    self._mp_teardown('the host left the anima')
                     return
                 if ev.get('kind') == 'death' \
                         and ev.get('pid') == mp.local_pid \
@@ -3135,7 +3172,7 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 (f'<{ev.get("name", "?")}> {ev.get("msg", "")}', '',
                  rl.get_time()))
         elif kind == 'rejoin' and ev.get('pid') == self.mp.local_pid:
-            # the host respawned us at the party: back into the delve
+            # the host respawned us at the party: back into the anima
             self.mp.local_dead = False
             self._enter_anima_view_from_party()
         elif kind == 'host_left':
@@ -3144,43 +3181,88 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
             pass   # corpse handling is the renderer's business
 
     def _enter_anima_view_from_party(self):
-        """Guest re-entry: reopen the delve view with the world already
+        """Guest re-entry: reopen the anima view with the world already
         streaming from the host."""
         self.mp.local_dead = False
         self._mp_apply_world()
         self.state = STATE_PLAYING
         self.raid_running = True
 
+    def _mp_stats_snapshot(self):
+        return {'accuracy': self.stats.get('accuracy', 100),
+                'attack_damage': 10.0 * self.stats.get(
+                    'attack_damage_mult', 1.0),
+                'crit_chance': self.stats.get('_crit_chance', 0.0),
+                'max_hp': self.stats.get('max_health', 100)}
+
+    def _mp_join_net(self, code):
+        """Join the ROOM as soon as Join is clicked (issue #114): the
+        guest appears in the host lobby immediately, before any character
+        is picked. The launch later attaches identity via the hello."""
+        import mp_debug
+        mp_debug.log('mp', 'join_net', code_len=len(code))
+        from mp_session import MpSession
+        from net_client import NetClient, relay_url
+        if self.mp is not None:
+            self.mp.net.disconnect()
+        self.mp = MpSession('guest', NetClient(relay_url()), 'p2',
+                            'Guest', 'fighter', 1,
+                            self._mp_stats_snapshot())
+        self.mp.start_join(code)
+        self.menu_sys._mp_join_error = None
+
     def _mp_begin_session(self, role):
-        """Open the MP session for the launching character (issue #114).
-        Host: lobby state (code shown, Start = enter the anima). Guest:
-        join-wait state (full_sync opens the party delve)."""
+        """Open (or attach to) the MP session at character launch.
+        Host: creates the room and shows the lobby code. Guest: the room
+        was already joined at code entry - only the identity is updated."""
+        import mp_debug
+        mp_debug.log('mp', 'begin_session', role=role,
+                     had_session=self.mp is not None)
         from mp_session import MpSession
         from net_client import NetClient, relay_url
         menu = self.menu_sys
         pending = getattr(menu, '_mp_pending_role', None) or role
         menu._mp_pending_role = None
         code = getattr(menu, '_mp_room_code', '')
-        snap = {'accuracy': self.stats.get('accuracy', 100),
-                'attack_damage': 10.0 * self.stats.get(
-                    'attack_damage_mult', 1.0),
-                'crit_chance': self.stats.get('_crit_chance', 0.0),
-                'max_hp': self.stats.get('max_health', 100)}
-        self.mp = MpSession(role, NetClient(relay_url()),
-                            'p1' if role == 'host' else 'p2',
-                            self.char.name, self.char.looks,
-                            self.char.level, snap)
+        snap = self._mp_stats_snapshot()
         if role == 'host':
+            self.mp = MpSession('host', NetClient(relay_url()), 'p1',
+                                self.char.name, self.char.looks,
+                                self.char.level, snap)
             self.mp.start_host()
-            self.state = 'mp_host_lobby'
-            from systems import chat as _chat
+            mp_debug.log('mp', 'host_room', code=self.mp.lobby_code)
+            self.menu_sys.set_state('mp_host_lobby', prev='main')
         else:
-            self.mp.start_join(code)
-            self.state = 'mp_guest_wait'
+            if self.mp is None or self.mp.role != 'guest':
+                self.mp = MpSession('guest', NetClient(relay_url()), 'p2',
+                                    self.char.name, self.char.looks,
+                                    self.char.level, snap)
+                self.mp.start_join(code)
+            else:
+                # already in the room from code entry: adopt the character
+                self.mp.name = self.char.name
+                self.mp.vessel = self.char.looks
+                self.mp.level = self.char.level
+                self.mp.stats_snapshot = snap
+            self.menu_sys.set_state('mp_guest_wait', prev='main')
+        # The texture loader has already run in the solo flow for an
+        # existing character; MP does NOT need a second load (a fresh load
+        # here was the source of the "code -> hub" fall-through). If the
+        # assets are missing, fall back to the load once - otherwise go
+        # straight to the menu-state lobby/wait screen.
+        if not getattr(self, '_textures_loaded', False):
+            self._mp_after_load = True
+            self._start_loading()
+        else:
+            self._mp_after_load = False
+            self.state = STATE_MENU
+            self.menu_sys.set_state(
+                'mp_host_lobby' if role == 'host' else 'mp_guest_wait',
+                prev='main')
 
     def _mp_apply_world(self):
         """Guest: project the received world view onto the local game
-        state so the normal renderer draws the host's delve."""
+        state so the normal renderer draws the host's anima."""
         world = self.mp.world
         if world is None:
             return
@@ -3215,6 +3297,18 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 self.player_facing = p.get('facing', 'S')
                 self.player_state = ('walk' if p.get('anim') == 'run'
                                      else 'idle')
+
+    def _mp_guest_enter(self):
+        """Guest: the world arrived (full_sync) - start at the HUB."""
+        self.mp.local_dead = False
+        self._enter_hub()
+        self._mp_apply_world()
+
+    def _start_mp_hub(self):
+        """Host's Launch button: enter the hub with the MP session live.
+        Both players then walk to the hub portal and enter the anima
+        together (owner ruling 2026-12-10 - no one starts inside it)."""
+        self._enter_hub()
 
     def _mp_guest_game_update(self, dt):
         """The guest's lean in-game loop: MP tick, input → intents, own
@@ -4029,6 +4123,26 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 output = (f"Weather FX {'ON' if self._weather_enabled else 'OFF'} "
                           f"· rain: {'yes' if self.weather.get('raining') else 'no'} "
                           f"(intensity {self.weather.get('intensity', 0.0):.2f})")
+        elif command == 'mpdebug':
+            # dev-only MP flow logger (plan Phase A) - never a cheat
+            import mp_debug
+            if len(parts) < 2:
+                output = ('/mpdebug on|off|dump|clear - multiplayer flow log')
+            elif parts[1] == 'on':
+                mp_debug.enable(True)
+                output = 'MP flow debug ON'
+            elif parts[1] == 'off':
+                mp_debug.enable(False)
+                output = 'MP flow debug OFF'
+            elif parts[1] == 'clear':
+                mp_debug.clear()
+                output = 'MP flow log cleared'
+            else:
+                rows = mp_debug.dump(40)
+                for row in rows:
+                    self._chat_log.append(('  ' + row, '',
+                                           time.perf_counter()))
+                output = f'MP flow log: {len(rows)} events'
         elif command == 'help':
             output = '/god  /heal  /kill  /give <item> [n|rarity]  /zoom <n>  /horde <1..10>  /dmg'
             output += '\n/descend <attr> <0..10>   /perk <id> <0..max>   /pp [color|bloom|wave|dream|gray|pixel|swirl] [on|off|<val>]'

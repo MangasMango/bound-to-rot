@@ -760,7 +760,7 @@ class HudRenderMixin:
                        rl.Color(255, 180, 60, if_alpha))
 
         # Death notice (issue #48): the end screen is gone - the XP loss is
-        # announced here in the hub, with the delve banked for re-entry
+        # announced here in the hub, with the anima banked for re-entry
         death_notice = getattr(self, '_death_notice', None)
         if death_notice:
             dn_alpha = int(min(255, death_notice['timer'] * 85))
@@ -775,7 +775,7 @@ class HudRenderMixin:
                        rl.Color(200, 60, 60, dn_alpha))
             fonts.draw(dn_msg, int(dn_x), int(ch // 2 - 46), dn_fs,
                        rl.Color(220, 70, 60, dn_alpha))
-            sub = 'Your delve remains as it stood - re-enter to resume'
+            sub = 'Your anima remains as it stood - re-enter to resume'
             sub_fs = scale_font(14)
             sub_tw = fonts.measure(sub, sub_fs)
             fonts.draw(sub, cw // 2 - sub_tw // 2, int(ch // 2 - 46 + dn_fs + 6),

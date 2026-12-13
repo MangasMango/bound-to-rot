@@ -36,7 +36,8 @@ from ui import fonts
 
 # The chat panel lives in the living states only - menus/loading/dead
 # screens have no chat remnants, the editor has no chat at all.
-_CHAT_DRAW_STATES = (STATE_PLAYING, STATE_HUB, STATE_PAUSED)
+_CHAT_DRAW_STATES = (STATE_PLAYING, STATE_HUB, STATE_PAUSED,
+                     STATE_MENU)   # MP lobby screens (issue #114)
 
 OUTLINE_COLOR_IDLE = rl.Color(0, 0, 0, 255)
 OUTLINE_COLOR_HIT = rl.Color(190, 20, 20, 255)

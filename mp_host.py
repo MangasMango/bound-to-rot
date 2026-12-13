@@ -119,7 +119,7 @@ def delta_payload(prev_briefs: dict, enemies: list, players: list,
 def full_sync_payload(map_seed, depth, chart_graph, players,
                       ground_items, map_grid=None) -> dict:
     """Everything a joining guest needs: the map grid itself (exact sync -
-    a 50×50 int grid is ~8KB JSON, far under the wire cap), the delve
+    a 50×50 int grid is ~8KB JSON, far under the wire cap), the anima
     chart graph in full, the party, and the live ground drops."""
     return {
         't': 'full_sync',

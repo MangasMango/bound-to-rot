@@ -594,7 +594,7 @@ class AnimaRenderMixin:
                            draw_size, e['angle'],
                            e.get('color', rl.WHITE), progress=progress)
     def _draw_ambient_particles(self, cw, ch):
-        """Ambient delve atmosphere (issue #17): torch smoke wisps + dust
+        """Ambient anima atmosphere (issue #17): torch smoke wisps + dust
         motes drifting in the lit ground.
 
         Drawn as soft radial-gradient sprites (slow rotation + growth for

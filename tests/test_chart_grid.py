@@ -39,7 +39,7 @@ def _grown_graph(seed=7, rows=6):
 
 
 def _assert_orthogonal(test, graph):
-    """Delve parity (owner ruling 2026-12-04): paths are CARDINAL - a
+    """Anima parity (owner ruling 2026-12-04): paths are CARDINAL - a
     bent edge runs vertically from the parent's column, then horizontally
     on the child's row (one L per row-step). Waypoints in
     graph['edge_paths'] carry the bend; edges without waypoints must be
@@ -85,7 +85,7 @@ class TestOrthogonalEdges(unittest.TestCase):
             _assert_orthogonal(self, _grown_graph(seed))
 
     def test_bent_paths_claim_a_unique_corridor(self):
-        """Delve parity (owner ruling 2026-12-04): a bent edge's waypoint
+        """Anima parity (owner ruling 2026-12-04): a bent edge's waypoint
         sits at the bend (parent column, child row) and the edge books a
         half-row corridor cell - two edges can never bend through the same
         corridor, so paths never cross. Corridor cells never coincide with
@@ -162,9 +162,9 @@ class TestReachability(unittest.TestCase):
                                  'a dead end parented a deeper node')
 
     def test_laterals_exist(self):
-        """Delve parity (owner ruling 2026-12-04): rolled laterals plus the
+        """Anima parity (owner ruling 2026-12-04): rolled laterals plus the
         degree repair keep in-row connections common - the degree rule
-        itself is pinned in tests/test_delve_grid.py."""
+        itself is pinned in tests/test_anima_grid.py."""
         graph = _grown_graph(seed=9, rows=10)
         same_row_edges = [e for e in graph['edges']
                           if graph['nodes'][e[0]]['depth']

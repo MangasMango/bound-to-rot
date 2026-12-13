@@ -104,6 +104,14 @@ class SessionGameFlowTests(unittest.TestCase):
         self.assertEqual(av['y'], 0.0)
 
     def test_guest_attack_intent_damages_a_host_enemy(self):
+        # deterministic hits: hit_chance clamps to 95%, so ~5% of casts
+        # would miss and make this flaky
+        from unittest import mock as _mock
+        import systems.combat as _combat
+        hit_patch = _mock.patch.object(_combat, 'hit_chance',
+                                       lambda acc, eva: 1.0)
+        hit_patch.start()
+        self.addCleanup(hit_patch.stop)
         zombie = {'id': 'sk0', 'enemy_type': 'skeleton', 'x': 5.5, 'y': 5.0,
                   'health': 100, 'max_health': 100, 'state': 'idle',
                   'evasion': 0}

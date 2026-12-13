@@ -85,8 +85,8 @@ ZONE_MODS = {
 def zone_for_depth(depth: int) -> dict:
     """Return the fracture-zone dict (biome + modifiers) for a depth.
 
-    Delve parity (owner ruling 2026-12-04): city bands carry a `city`
-    tier (0/1/2) at the Delve breakpoints; city rows force a major boss
+    Anima parity (owner ruling 2026-12-04): city bands carry a `city`
+    tier (0/1/2) at the Anima breakpoints; city rows force a major boss
     on the band's first row."""
     biome = biome_for_depth(depth)
     mods = dict(ZONE_MODS.get(biome['name'], {}))
@@ -130,9 +130,9 @@ NODE_ICONS = {
 CHART_COL_SPACING = 300.0   # px per 1.0 of the 0-1 row column axis
 CHART_ROW_SPACING = 46.0    # px per depth row (depth 1 sits at y = 0)
 
-# ── Delve-parity grid topology (owner ruling 2026-12-04, issues #47+#49,
-# .ai/POE_DELVE_ALGORITHM_1TO1_PLAN.md) ─────────────────────────────────
-# The chart is a CARDINAL GRID of cells (PoE Delve's DelveGrid dat model:
+# ── Anima-parity grid topology (owner ruling 2026-12-04, issues #47+#49,
+# .ai/POE_ANIMA_ALGORITHM_1TO1_PLAN.md) ─────────────────────────────────
+# The chart is a CARDINAL GRID of cells (PoE Anima's AnimaGrid dat model:
 # path tiles ─ │ ┌ ┐ └ ┘ between node cells). Nodes carry an integer grid
 # x (`gx`); depth rows are the grid y. col == gx / CHART_LANES keeps the
 # old 0-1 column axis valid, so px mapping is unchanged. Paths bend:
@@ -147,23 +147,23 @@ CELL_X = CHART_COL_SPACING / GX_SCALE   # px per grid x step (= 75)
 LATERAL_EDGE_CHANCE = 0.70   # rolled laterals; the degree repair adds
                              # more only where a node would sit at degree 2
 
-# Spine-walker knobs (Delve feel): the frontier oscillates 3..5 heads via
+# Spine-walker knobs (Anima feel): the frontier oscillates 3..5 heads via
 # junction splits and rejoining confluences. Node degree ends up 1 (fresh
 # frontier tips), 3 (junction / confluence / lateralled interior), or 4
-# (rare double-lateral) - Delve's "1, 3, or 4 paths, never 2" rule.
+# (rare double-lateral) - Anima's "1, 3, or 4 paths, never 2" rule.
 SPINE_MIN_HEADS = 3
 SPINE_MAX_HEADS = 5
 SPLIT_CHANCE = 0.45
 MERGE_CHANCE = 0.30
 TOPO_COOLDOWN = 2            # rows between splits/merges
 SPREAD_HALF_WIDTH = 4        # the mine stays in a band around the
-                             # entrance column - Delve's chart never
+                             # entrance column - Anima's chart never
                              # marches off-screen (issue #47 follow-up)
-POCKET_CHANCE = 0.30         # per-row side pocket (Delve hidden-pocket feel)
+POCKET_CHANCE = 0.30         # per-row side pocket (Anima hidden-pocket feel)
 POCKET_MAX_EXTRA = 2         # pocket nodes beyond the frontier width
 
-# Delve city bands (owner ruling 2026-12-04): biome rotation gains city
-# tiers at the Delve breakpoints (first city >=50, second >=90, third
+# Anima city bands (owner ruling 2026-12-04): biome rotation gains city
+# tiers at the Anima breakpoints (first city >=50, second >=90, third
 # >=130), repeating every CITY_PERIOD_AFTER rows afterwards.
 CITY_MIN_DEPTH = 50
 CITY_BREAKPOINTS = (50, 90, 130)
@@ -174,7 +174,7 @@ CITY_BAND_WIDTH = 12
 def city_tier_at_depth(depth: int):
     """City tier 0/1/2 when depth sits inside a city band, else None.
 
-    Delve breakpoints: Vaal Outpost >=50, Abyssal City >=90, Primeval
+    Anima breakpoints: Vaal Outpost >=50, Abyssal City >=90, Primeval
     Ruins >=130 (boss minimums); after the third breakpoint a city band
     recurs every CITY_PERIOD_AFTER rows, cycling the tiers."""
     depth = max(1, int(depth))
@@ -357,7 +357,7 @@ def _pick_node_type(rng, allow_boss=False):
 
 def _make_node(rng, depth, col, is_start=False, allow_boss=False,
                force_type=None, allow_dead=False, gx=None):
-    """Create a chart node. Delve parity: nodes live on the grid
+    """Create a chart node. Anima parity: nodes live on the grid
     (`gx` integer, col == gx / GX_SCALE) and dead ends are gone - the
     spine never dies (issue #47); `allow_dead` survives only for the
     legacy supply path and is never rolled by the walker."""
@@ -464,7 +464,7 @@ def _revive_node(rng, node):
 
 
 def _claim_cells(graph: dict, cells) -> bool:
-    """Book grid cells for a path (Delve invariant: paths never overlap or
+    """Book grid cells for a path (Anima invariant: paths never overlap or
     cross - shared cells are the crossing). Returns False when any cell is
     already claimed, in which case NOTHING is claimed."""
     occupied = {tuple(c) for c in graph.get('path_cells', [])}
@@ -486,7 +486,7 @@ def _gx_of(node: dict) -> int:
 
 def _add_lateral(graph: dict, a: dict, b: dict) -> bool:
     """Link two same-row nodes sideways, claiming any intermediate grid
-    cells (Delve: paths never overlap or cross). Returns False when the
+    cells (Anima: paths never overlap or cross). Returns False when the
     edge exists or a cell is blocked."""
     if a['depth'] != b['depth']:
         return False
@@ -512,7 +512,7 @@ def _add_lateral(graph: dict, a: dict, b: dict) -> bool:
 def _bend_edge(graph: dict, rng, parent: dict, child_gx: int,
                force_type=None, allow_boss=False,
                child: dict | None = None) -> dict:
-    """Attach a Delve-style L path: parent -> (parent gx, child row) ->
+    """Attach a Anima-style L path: parent -> (parent gx, child row) ->
     child cell (cardinal, rendered via the waypoint).
 
     The bend claims a HALF-ROW corridor cell (pgx, y - 0.5) - crossing
@@ -546,9 +546,9 @@ def _bend_edge(graph: dict, rng, parent: dict, child_gx: int,
 
 
 def _repair_degrees(graph: dict, rng, row: int):
-    """Delve degree rule (1/3/4, never 2): any node on `row` with exactly
+    """Anima degree rule (1/3/4, never 2): any node on `row` with exactly
     degree 2 gets a lateral edge to a same-row neighbour (left first, then
-    right). Nodes with no free neighbour stay at 2 - Delve's documented
+    right). Nodes with no free neighbour stay at 2 - Anima's documented
     rare 'path too long' exception."""
     deg = {}
     for p, c in graph['edges']:
@@ -572,7 +572,7 @@ def _repair_degrees(graph: dict, rng, row: int):
 
 
 def _extend_row(graph: dict, rng: random.Random):
-    """Grow one depth row with the Delve spine walker (owner ruling
+    """Grow one depth row with the Anima spine walker (owner ruling
     2026-12-04, 1:1 parity plan).
 
     The spine is a set of frontier `heads` that ALWAYS extend - no lane
@@ -581,7 +581,7 @@ def _extend_row(graph: dict, rng: random.Random):
     node parenting two children, degree 3) and rejoin at confluences (two
     parents sharing one child, degree 3), keeping the frontier between
     SPINE_MIN_HEADS and SPINE_MAX_HEADS. Checkpoints land every 5 rows;
-    city bands force a major boss on their first row (Delve parity)."""
+    city bands force a major boss on their first row (Anima parity)."""
     max_d = graph['max_depth']
     next_d = max_d + 1
 
@@ -599,7 +599,7 @@ def _extend_row(graph: dict, rng: random.Random):
     graph['topo_cd'] = max(0, graph.get('topo_cd', 0) - 1)
     topo = graph['topo_cd'] == 0
 
-    # current degrees - topology events must respect Delve's 1..4 paths
+    # current degrees - topology events must respect Anima's 1..4 paths
     # per node: a split adds 2 edges to the parent (deg <= 2 required), a
     # merge adds 1 to each parent (deg <= 3 required)
     deg = {}
@@ -683,7 +683,7 @@ def _extend_row(graph: dict, rng: random.Random):
         shared = len(job) == 3
         force = 'checkpoint' if i == checkpoint_slot else None
         if i == 0 and city_start is not None:
-            force = 'boss'   # Delve: cities carry a major boss
+            force = 'boss'   # Anima: cities carry a major boss
         allow_boss = (next_d % 10 == 0) and force is None
         child = _bend_edge(graph, rng, head, tgx,
                            force_type=force, allow_boss=allow_boss)
@@ -695,10 +695,10 @@ def _extend_row(graph: dict, rng: random.Random):
         if child not in new_nodes:
             new_nodes.append(child)
 
-    # 4b) side pockets (Delve feel): occasionally pad the row with an
+    # 4b) side pockets (Anima feel): occasionally pad the row with an
     # extra node laterally off a descent node. Pockets are TERMINAL loot
     # rooms - they never join the frontier (only the crawl keeps
-    # descending, exactly like Delve's hidden pockets). They stay
+    # descending, exactly like Anima's hidden pockets). They stay
     # enterable and carry rewards, so they read as bonus rooms, not
     # chart-killing dead ends.
     descent_nodes = list(new_nodes)
@@ -717,7 +717,7 @@ def _extend_row(graph: dict, rng: random.Random):
             graph['edges'].append((host['id'], pocket['id']))
             new_nodes.append(pocket)
 
-    # 5) Delve degree rule (1..4 paths per node). Rolled laterals land on
+    # 5) Anima degree rule (1..4 paths per node). Rolled laterals land on
     # the PREVIOUS row - its nodes all have children now (interior), so a
     # lateral never inflates a frontier tip. Repair fixes any degree-2
     # stragglers on both rows.
@@ -1055,7 +1055,7 @@ def ensure_row_supply(graph: dict, rng: random.Random, current_id) -> int:
     anchor = current if side is None else (right if side == 'right' else left)
 
     # fresh batch: contiguous beyond the chosen extremity (one grid cell
-    # per node, Delve grid parity - col == gx / GX_SCALE stays true)
+    # per node, Anima grid parity - col == gx / GX_SCALE stays true)
     n_new = rng.randint(2, 3)
     if side == 'left':
         base_gx = min(_gx_of(n) for n in row)
@@ -1069,7 +1069,7 @@ def ensure_row_supply(graph: dict, rng: random.Random, current_id) -> int:
     node_cells = _node_cells(graph)
     for gx in gxs:
         if (gx, depth) in claimed or (gx, depth) in node_cells:
-            continue   # Delve: nodes never sit on a path, paths never on nodes
+            continue   # Anima: nodes never sit on a path, paths never on nodes
         node = _make_node(rng, depth, gx / GX_SCALE, allow_dead=False, gx=gx)
         node['state'] = STATE_AVAILABLE
         graph['nodes'][node['id']] = node
@@ -1103,7 +1103,7 @@ def ensure_depth_rows(graph: dict, rng: random.Random, target_depth: int,
                       lookahead: int = 4):
     """Lazily extend the chart until target_depth + lookahead rows exist.
 
-    Delve reveal radius (owner ruling 2026-12-04, issue #47): the frontier
+    Anima reveal radius (owner ruling 2026-12-04, issue #47): the frontier
     always shows several rows of living chart ahead - the "map keeps
     going" feel."""
     while graph['max_depth'] < target_depth + lookahead:

@@ -62,14 +62,40 @@ ROOM_CODE_CHARS = string.ascii_uppercase
 
 # ── config (the relay URL never lives in the repo - owner ruling) ────────
 
-def relay_url(default='ws://localhost:9001'):
-    """The relay endpoint: BTR_RELAY_URL env, else %APPDATA%/BTR/relay.json
-    ("relay_url" key), else the localhost default."""
+def _load_dotenv(path):
+    """Minimal .env loader (KEY=VALUE lines, no dependency)."""
+    try:
+        with open(path, encoding='utf-8') as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                key, value = key.strip(), value.strip().strip('"\'')
+                if key and key not in os.environ:
+                    os.environ[key] = value
+    except OSError:
+        pass
+
+
+def relay_url(default='ws://localhost:9001', dotenv_path=None):
+    """The relay endpoint: .env at the project root (BTR_RELAY_URL), then
+    the process env, then %APPDATA%/BTR/relay.json, then the default."""
+    global _RELAY_CONFIG_PATH
+    _RELAY_CONFIG_PATH = None
+    if dotenv_path is not False:
+        from config import PROJECT_ROOT
+        _load_dotenv(dotenv_path or os.path.join(PROJECT_ROOT, '.env'))
     env = os.environ.get('BTR_RELAY_URL')
     if env:
+        _RELAY_CONFIG_PATH = '.env (BTR_RELAY_URL)'
         return env
-    base = os.environ.get('APPDATA', os.path.expanduser('~'))
+    # Windows: %APPDATA%\BTR - Linux/Mac: XDG config home (~/.config)
+    base = (os.environ.get('APPDATA')
+            or os.environ.get('XDG_CONFIG_HOME')
+            or os.path.join(os.path.expanduser('~'), '.config'))
     cfg = os.path.join(base, 'BTR', 'relay.json')
+    _RELAY_CONFIG_PATH = cfg
     try:
         with open(cfg, encoding='utf-8') as fh:
             data = json.load(fh)
@@ -79,6 +105,27 @@ def relay_url(default='ws://localhost:9001'):
     except (OSError, ValueError):
         pass
     return default
+
+
+_RELAY_CONFIG_PATH = None
+
+
+def relay_config_path() -> str:
+    """Where the relay URL was (or should be) configured - shown on the
+    MP screens so a missing/incorrect config is visible in-game."""
+    return _RELAY_CONFIG_PATH or os.path.join(
+        os.environ.get('APPDATA', os.path.expanduser('~')), 'BTR',
+        'relay.json')
+
+
+def silence_websocket_spam():
+    """websockets logs every failed connect to stderr - the MP screens
+    already surface connection errors, so the console noise is off."""
+    import logging
+    logging.getLogger('websockets').setLevel(logging.CRITICAL)
+
+
+silence_websocket_spam()
 
 
 def make_room_code() -> str:
@@ -234,15 +281,21 @@ class NetClient:
         asyncio.set_event_loop(self._loop)
         try:
             self._loop.run_until_complete(self._session())
-        except Exception:
-            pass
+        except Exception as exc:
+            # a silently-dead session thread looked EXACTLY like an
+            # empty lobby (issue #114 debugging) - surface it
+            try:
+                self._ctrl_q.put({'t': 'error', 'msg': f'net: {exc}'})
+            except Exception:
+                pass
         finally:
             self.connected = False
 
     async def _session(self):
         async with websockets.connect(self.url, max_size=MAX_MSG_BYTES) as ws:
             self._ws = ws
-            hello = {'t': self.role, 'room': self.room}
+            hello = {'t': 'join' if self.role == 'guest' else 'host',
+                     'room': self.room}
             await ws.send(encode_msg(hello))
             if self.role == 'guest':
                 self._ctrl_q.put({'t': 'connecting'})

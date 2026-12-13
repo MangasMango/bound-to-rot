@@ -13,18 +13,18 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Delve-parity chart invariants (issues #47 + #49, owner ruling
-2026-12-04 - .ai/POE_DELVE_ALGORITHM_1TO1_PLAN.md).
+"""Anima-parity chart invariants (issues #47 + #49, owner ruling
+2026-12-04 - .ai/POE_ANIMA_ALGORITHM_1TO1_PLAN.md).
 
 The anima chart is generated 1:1 with the community-reverse-engineered
-PoE Delve rules:
+PoE Anima rules:
   * the mine is a cardinal grid of cells; paths bend (vertical drop,
     then a horizontal run on the child row) and never overlap or cross;
   * nodes have 1, 3, or 4 visible paths - 2 only "occasionally" (the
     documented long-path exception), never more than 4;
   * the crawl NEVER dies: the spine always extends, depth is unbounded;
   * the chart reveals several rows ahead (the map keeps going);
-  * city biomes at Delve breakpoints (50/90/130, then periodic) carrying
+  * city biomes at Anima breakpoints (50/90/130, then periodic) carrying
     a major boss on the band's first row;
   * NO mineshaft and NO hidden nodes (owner exclusions).
 """
@@ -65,10 +65,10 @@ def _reachable_from(graph, start_id):
     return seen
 
 
-class DelveDegreeRuleTests(unittest.TestCase):
+class AnimaDegreeRuleTests(unittest.TestCase):
 
     def test_node_degrees_are_one_three_or_four(self):
-        """Delve: '1, 3, or 4 paths' - degree 2 only occasionally (the
+        """Anima: '1, 3, or 4 paths' - degree 2 only occasionally (the
         documented long-path exception, <10%), never more than 4."""
         for seed in (1, 7, 42, 99, 777):
             graph = _grown(seed, 120)
@@ -85,7 +85,7 @@ class DelveDegreeRuleTests(unittest.TestCase):
                                f'seed {seed}: junctions/confluences dominate')
 
     def test_frontier_tips_have_a_single_path(self):
-        """Fresh frontier heads read as degree 1 (the Delve crawl tip)."""
+        """Fresh frontier heads read as degree 1 (the Anima crawl tip)."""
         graph = _grown(7, 30)
         for nid in graph['heads']:
             deg = _degrees(graph)
@@ -93,10 +93,10 @@ class DelveDegreeRuleTests(unittest.TestCase):
                              'a frontier head must carry exactly one path')
 
 
-class DelvePathInvariantTests(unittest.TestCase):
+class AnimaPathInvariantTests(unittest.TestCase):
 
     def test_paths_never_share_a_grid_cell(self):
-        """Delve: 'paths never overlap, never intersect (other than at
+        """Anima: 'paths never overlap, never intersect (other than at
         nodes)' - claimed cells are unique and never node cells."""
         for seed in (1, 42):
             graph = _grown(seed, 80)
@@ -122,7 +122,7 @@ class DelvePathInvariantTests(unittest.TestCase):
                 self.assertIsNone(wp)
 
 
-class DelveInfinityTests(unittest.TestCase):
+class AnimaInfinityTests(unittest.TestCase):
 
     def test_spine_never_stalls(self):
         """Issue #47 core report: going deep must never run out of chart.
@@ -137,7 +137,7 @@ class DelveInfinityTests(unittest.TestCase):
                                  'the spine stalled - chart went finite')
             self.assertFalse(any(n.get('dead_end') for n in
                                  graph['nodes'].values()),
-                             'no dead ends in the Delve spine')
+                             'no dead ends in the Anima spine')
 
     def test_cleared_chain_reaches_the_frontier(self):
         """Spine continuity: the entrance connects to every frontier head
@@ -158,9 +158,9 @@ class DelveInfinityTests(unittest.TestCase):
         self.assertGreaterEqual(graph['max_depth'], 14)
 
 
-class DelveCityTests(unittest.TestCase):
+class AnimaCityTests(unittest.TestCase):
 
-    def test_city_bands_at_delve_breakpoints(self):
+    def test_city_bands_at_anima_breakpoints(self):
         self.assertIsNone(anima_gen.city_tier_at_depth(49))
         self.assertEqual(anima_gen.city_tier_at_depth(50), 0)
         self.assertEqual(anima_gen.city_tier_at_depth(90), 1)
@@ -185,7 +185,7 @@ class DelveCityTests(unittest.TestCase):
                             'the city band start lacks its major boss')
 
 
-class DelveCompatTests(unittest.TestCase):
+class AnimaCompatTests(unittest.TestCase):
 
     def test_rebuild_is_deterministic(self):
         a = anima_gen.rebuild_graph_from_save(7, 30)
@@ -218,9 +218,9 @@ class DelveCompatTests(unittest.TestCase):
         self.assertEqual(orphans, [])
 
 
-class DelveRenderTests(unittest.TestCase):
+class AnimaRenderTests(unittest.TestCase):
     """The presentation half (Phase D / issue #49): the chart screen must
-    draw a DEEP delve - bent edges, city bands, gauge ticks - without
+    draw a DEEP anima - bent edges, city bands, gauge ticks - without
     crashing, using the same headless seam as test_anima_chart_rework."""
 
     def test_deep_chart_draws_with_bends_and_city_bands(self):

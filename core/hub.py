@@ -224,8 +224,24 @@ class HubMixin:
                         self._hub_pending_interact = obj
                         break
 
-            # walk
-            if self.dest_col is not None:
+            # walk - MP guests (issue #114) route movement through
+            # intents: the HOST walks their avatar on the shared hub and
+            # the guest snaps to it from the world deltas. No local walk.
+            if getattr(self, 'mp', None) is not None \
+                    and self.mp.role == 'guest' and self.mp.started:
+                dx = dy = 0.0
+                if self.dest_col is not None:
+                    ddx, ddy = self.dest_col - self.px, self.dest_row - self.py
+                    dist = math.hypot(ddx, ddy)
+                    if dist > 0.3:
+                        dx, dy = ddx / dist, ddy / dist
+                    else:
+                        self.dest_col = self.dest_row = None
+                self.mp.set_local_intent(
+                    None if dx == 0.0 and dy == 0.0 else
+                    {'t': 'move', 'dx': dx, 'dy': dy})
+                self.player_state = 'walk' if (dx or dy) else 'idle'
+            elif self.dest_col is not None:
                 self._walk_toward(self.dest_col, self.dest_row, dt, 1.0)
             else:
                 self.player_state = 'idle'
@@ -295,6 +311,30 @@ class HubMixin:
                 'big_art': True,      # legacy character canvas keeps ENTITY_BASE size
             }
             actors = []
+            # Remote party members (issue #114): host-simulated avatars on
+            # the host, interpolated host states on guests - same vessel
+            # spritesheets, drawn as regular hub actors
+            if getattr(self, 'mp', None) is not None and self.mp.started:
+                if self.mp.role == 'host':
+                    remotes = self.mp.session.player_states({
+                        pid: (av['x'], av['y'], av['hp'], av['max_hp'],
+                              'S', 'idle', 0)
+                        for pid, av in self.mp.avatars.items()})
+                else:
+                    remotes = self.mp.remote_states()
+                for rs in remotes:
+                    if rs.get('pid') == self.mp.local_pid or rs.get('dead'):
+                        continue
+                    sprs = self._player_sprites.get(rs.get('vessel', 'fighter'),
+                                    self._player_sprites.get('fighter', {}))
+                    actors.append({
+                        'col': rs.get('x', 0.0), 'row': rs.get('y', 0.0),
+                        'sprite': sprs.get('default walk' if rs.get('anim') == 'run' else 'default idle'),
+                        'direction': rs.get('facing', 'S'),
+                        'time': self.anim_time,
+                        'idle': rs.get('anim', 'idle') != 'run',
+                        'scale': 1, 'shadow': True, 'big_art': True,
+                    })
             # Blacksmith anvil - inert waypoint (the vendor's shop died
             # with the gold economy); atlas prop art, tile-riding size
             if self._anvil_spr:

@@ -74,7 +74,7 @@ def test_particles_cull_after_lifetime():
     for _ in range(int(ambient.SMOKE_LIFE / 0.033) + 10):
         system.update(0.033, rng, [], 1.0, 1.0)
     # the spawned wisp expired (dust keeps respawning around the light on
-    # purpose - the delve is never static)
+    # purpose - the anima is never static)
     assert all(p['kind'] != 'smoke' for p in system.particles)
 
 

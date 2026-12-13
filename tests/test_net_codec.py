@@ -90,16 +90,34 @@ class RelayConfigTests(unittest.TestCase):
             else:
                 os.environ['BTR_RELAY_URL'] = old
 
-    def test_relay_url_falls_back_to_default(self):
+    def test_config_file_wins_over_default(self):
+        """Precedence: env > .env > relay.json > default (issue #114).
+        With no env and no .env, a relay.json in the config dir wins."""
+        import json
         import os
-        old = os.environ.get('BTR_RELAY_URL')
-        try:
-            os.environ.pop('BTR_RELAY_URL', None)
-            self.assertEqual(relay_url('ws://default:9001'),
+        import tempfile
+        old_env = os.environ.pop('BTR_RELAY_URL', None)
+        old_appdata = os.environ.get('APPDATA')
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ['APPDATA'] = tmp
+            cfg = os.path.join(tmp, 'BTR')
+            os.makedirs(cfg)
+            with open(os.path.join(cfg, 'relay.json'), 'w') as fh:
+                json.dump({'relay_url': 'ws://configured:9431'}, fh)
+            self.assertEqual(relay_url('ws://default:9001',
+                                       dotenv_path=False),
+                             'ws://configured:9431')
+            # no config file -> the default
+            os.remove(os.path.join(cfg, 'relay.json'))
+            self.assertEqual(relay_url('ws://default:9001',
+                                       dotenv_path=False),
                              'ws://default:9001')
-        finally:
-            if old is not None:
-                os.environ['BTR_RELAY_URL'] = old
+        if old_appdata is not None:
+            os.environ['APPDATA'] = old_appdata
+        else:
+            os.environ.pop('APPDATA', None)
+        if old_env is not None:
+            os.environ['BTR_RELAY_URL'] = old_env
 
 
 class LocalRelayLoopbackTests(unittest.TestCase):

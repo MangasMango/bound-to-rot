@@ -43,7 +43,7 @@ KEYBINDS_PATH  = os.path.join(_SAVE_DIR, 'keybinds.json')
 
 # ── action registry ───────────────────────────────────────────────────
 # (action_id, label, default_key, group). 'gameplay' actions fire during a
-# delve; 'interface' actions toggle screens/tools. Membership is data -
+# anima; 'interface' actions toggle screens/tools. Membership is data -
 # the Controls tab renders straight from this table.
 
 ACTIONS = (

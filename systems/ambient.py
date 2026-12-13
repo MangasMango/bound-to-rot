@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Ambient delve particles (issue #17).
+"""Ambient anima particles (issue #17).
 
 Two layers of world-space atmosphere, driven per sim tick and drawn as
 screen-space point markers by the anima renderer:

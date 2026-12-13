@@ -1,6 +1,9 @@
 # Python
 __pycache__/
 *.pyc
+# Local configuration (relay endpoint etc)
+/.env
+
 .venv/
 .pytest_cache/
 build/

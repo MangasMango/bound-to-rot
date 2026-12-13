@@ -67,13 +67,17 @@ class MpSession:
             self._last_capture = {}
             self._tick = 0
             self._dt_hint = 0.033
+            self._hellos = []
+            self._last_synced_map = None
         else:
             self.world = None
             self.remote = RemotePlayers()
             self.local_dead = False
             self._send_timer = 0.0
             self._local_intent = None
+            self._hello_timer = 0.0   # announce immediately after joining
         self.chat_out = []           # chat lines for the console
+        self.peer_count = 0          # connected room peers (lobby display)
         self.ping_ms = 0.0
         self._ping_ts = None         # outstanding probe timestamp
         self._ping_timer = 0.0
@@ -81,17 +85,21 @@ class MpSession:
     # ── lobby ────────────────────────────────────────────────────────────
 
     def start_host(self):
+        # the client-side code is provisional until the relay confirms
+        # with 'hosted' - the lobby shows "connecting" until then
         self.lobby_code = self.net.host()
 
     def start_join(self, code):
         self.net.join(code)
 
     def poll_lobby(self):
-        """Consume control frames while in the lobby. Returns
+        """Consume relay control frames ONCE and return
         ('hosted', code) / ('joined',) / ('peer_joined',) / ('error', msg)
-        tuples for the menu UI."""
+        tuples for the menu UI, applying the session side effects
+        (lobby_ready, lobby_code, peer_count) in the same pass."""
+        frames = self.net.poll_control()
         out = []
-        for ev in self.net.poll_control():
+        for ev in frames:
             t = ev.get('t')
             if t == 'hosted':
                 self.lobby_code = ev.get('room', self.lobby_code)
@@ -99,13 +107,24 @@ class MpSession:
                 out.append(('hosted', self.lobby_code))
             elif t == 'joined':
                 self.lobby_ready = True
+                self.peer_count = max(1, int(ev.get('peers', 0) or 1))
                 out.append(('joined',))
             elif t == 'peer_joined':
+                self.peer_count += 1
                 out.append(('peer_joined',))
             elif t == 'peer_left':
+                self.peer_count = max(0, self.peer_count - 1)
                 out.append(('peer_left',))
             elif t == 'error':
+                self.lobby_ready = False
                 out.append(('error', ev.get('msg', '')))
+        try:
+            import mp_debug
+            if mp_debug.is_enabled() and frames:
+                mp_debug.log('poll_lobby', 'drain',
+                             got=str([e.get('t') for e in frames]))
+        except Exception:
+            pass
         return out
 
     def begin_game(self):
@@ -123,10 +142,20 @@ class MpSession:
         broadcasts the world delta."""
         capture = self._last_capture
         events = []
-        for msg in self.net.poll():
+        msgs = self.net.poll()
+        try:
+            import mp_debug
+            if mp_debug.is_enabled() and msgs:
+                mp_debug.log('poll', str([m.get('t') for m in msgs]))
+        except Exception:
+            pass
+        for msg in msgs:
             t = msg.get('t')
             if t == 'ping':
                 self.net.send({'t': 'pong', 'ts': msg.get('ts', 0)})
+                continue
+            if t == 'hello':
+                self._hellos.append(msg)
                 continue
             if t in ('move', 'attack', 'pick', 'rejoin'):
                 self.session.queue_intent(msg.get('pid'), msg)
@@ -149,6 +178,21 @@ class MpSession:
         self._dt_hint = max(0.001, float(capture.get('dt', 0.033)))
         for pid, intent in self.session.drain_intents():
             self._apply_intent(pid, intent, capture, events)
+        # shared-world changes (the party entered the anima / a new node):
+        # the map grid changed, so every guest needs a fresh full_sync
+        cap = self._last_capture or {}
+        if self.started and cap.get('map') is not None \
+                and cap.get('map') is not self._last_synced_map:
+            self._last_synced_map = cap.get('map')
+            self.send_full_sync()
+        # guest identity hellos: a guest that joined announces itself and
+        # gets its full_sync immediately
+        for msg in list(self._hellos):
+            self._hellos.remove(msg)
+            self.add_guest(msg.get('pid', ''), msg.get('name', 'Guest'),
+                           msg.get('vessel', 'fighter'),
+                           msg.get('level', 1), msg.get('stats', {}))
+            self.send_full_sync()
         # guest avatar deaths broadcast once (the guest returns to its
         # hub and rejoins through the party - no permadeath)
         for pid, av in self.avatars.items():
@@ -295,8 +339,22 @@ class MpSession:
     def guest_tick(self, dt):
         """Poll the network; returns surfaced events (kill → grant XP
         locally, combat → fx, pickup-with-payload → inventory, chat)."""
+        try:
+            import mp_debug
+            if mp_debug.is_enabled():
+                mp_debug.log('guest_tick', 'enter', started=int(bool(self.started)),
+                             hello_timer=round(self._hello_timer, 2))
+        except Exception:
+            pass
         out = []
-        for msg in self.net.poll():
+        msgs = self.net.poll()
+        try:
+            import mp_debug
+            if mp_debug.is_enabled() and msgs:
+                mp_debug.log('poll', str([m.get('t') for m in msgs]))
+        except Exception:
+            pass
+        for msg in msgs:
             t = msg.get('t')
             if t == 'pong':
                 self.note_pong(msg.get('ts', 0))
@@ -309,7 +367,41 @@ class MpSession:
                 self.chat_out.append((msg.get('name', '?'),
                                       msg.get('msg', '')))
         if not self.started:
+            # joined but no world yet: announce ourselves so the host
+            # sends the full_sync with our identity
+            self._hello_timer -= dt
+            if self._hello_timer <= 0:
+                self._hello_timer = 1.0
+                try:
+                    import mp_debug
+                    mp_debug.log('hello', 'sent', pid=self.local_pid,
+                                 connected=int(bool(self.net.connected)))
+                except Exception:
+                    pass
+                self.net.send({'t': 'hello', 'pid': self.local_pid,
+                               'name': self.name, 'vessel': self.vessel,
+                               'level': self.level,
+                               'stats': self.stats_snapshot})
             return out
+        # keep the party fed with our input (20Hz-ish, cheap)
+        self._send_timer -= dt
+        if self._send_timer <= 0:
+            self._send_timer = 0.05
+            intent = self.take_local_intent()
+            if intent is not None:
+                intent = {'pid': self.local_pid, **intent}
+                self.net.send(intent)
+        # ping probe every 2s (polish: the HUD shows the RTT)
+        self._ping_timer -= dt
+        if self._ping_timer <= 0:
+            self._ping_timer = 2.0
+            if self._ping_ts is None:
+                import time as _time
+                self._ping_ts = _time.perf_counter()
+                self.net.send({'t': 'ping', 'ts': self._ping_ts})
+        return out
+
+    def note_pong(self, ts):
         # keep the party fed with our input (20Hz-ish, cheap)
         self._send_timer -= dt
         if self._send_timer <= 0:

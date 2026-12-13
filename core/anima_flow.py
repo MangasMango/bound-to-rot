@@ -351,7 +351,7 @@ class AnimaFlowMixin:
             _prog.save_anima_data(self.char.id, snapshot)
 
         def _exit_anima(self, destination='hub'):
-            # MP (issue #114): the host leaving the delve ends it for the
+            # MP (issue #114): the host leaving the anima ends it for the
             # whole party - guests tear down to their own hubs
             if getattr(self, 'mp', None) is not None \
                     and self.mp.role == 'host' and self.mp.started:
@@ -366,7 +366,7 @@ class AnimaFlowMixin:
             self._save_anima()
             self._anima = None
             if getattr(self, '_ambient', None) is not None:
-                self._ambient.clear()   # delve smoke/dust end with the delve
+                self._ambient.clear()   # anima smoke/dust end with the anima
             self.char_mgr.save()
             self._enter_hub()
 
