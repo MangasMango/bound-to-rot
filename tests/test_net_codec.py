@@ -137,19 +137,21 @@ class LocalRelayLoopbackTests(unittest.TestCase):
 
         # host sees both joins, guests see joined + their peers
         ctrl = host.poll_control()
-        self.assertIn({'t': 'peer_joined'}, ctrl)
-        self.assertIn({'t': 'peer_joined'}, ctrl)
+        self.assertIn({'t': 'peer_joined', 'from': 1}, ctrl)
+        self.assertIn({'t': 'peer_joined', 'from': 2}, ctrl)
         self.assertIn({'t': 'joined', 'peers': 1}, guest_a.poll_control())
 
         host.send({'t': 'full_sync', 'depth': 5})
         guest_a.send({'t': 'intent', 'dx': 1.0})
 
         host_in = host.poll()
-        self.assertIn({'t': 'intent', 'dx': 1.0}, host_in)
+        # every fanned frame is stamped with the sender's room index - the
+        # session layer binds game pids to that identity (spoof guard)
+        self.assertIn({'t': 'intent', 'dx': 1.0, '_from': 1}, host_in)
         ga_in = guest_a.poll()
         gb_in = guest_b.poll()
-        self.assertIn({'t': 'full_sync', 'depth': 5}, ga_in)
-        self.assertIn({'t': 'full_sync', 'depth': 5}, gb_in)
+        self.assertIn({'t': 'full_sync', 'depth': 5, '_from': 0}, ga_in)
+        self.assertIn({'t': 'full_sync', 'depth': 5, '_from': 0}, gb_in)
 
     def test_send_is_room_scoped(self):
         relay = LocalRelay()
@@ -165,7 +167,7 @@ class LocalRelayLoopbackTests(unittest.TestCase):
         self.assertEqual(other_host.poll(), [])   # rooms are isolated
         self.assertEqual(guest.poll(), [])
         other_host.send({'t': 'delta', 'tick': 2})
-        self.assertIn({'t': 'delta', 'tick': 2}, guest.poll())
+        self.assertIn({'t': 'delta', 'tick': 2, '_from': 0}, guest.poll())
 
     def test_guest_cannot_join_a_ghost_room(self):
         relay = LocalRelay()
@@ -175,7 +177,7 @@ class LocalRelayLoopbackTests(unittest.TestCase):
         self.assertIn({'t': 'error', 'msg': 'room not found'}, ctrl)
         self.assertFalse(guest.connected)
 
-    def test_host_disconnect_ends_the_room(self):
+    def test_host_disconnect_leaves_the_room_with_guests(self):
         relay = LocalRelay()
         host = relay.connect()
         code = host.host()
@@ -183,10 +185,32 @@ class LocalRelayLoopbackTests(unittest.TestCase):
         guest.join(code)
 
         host.disconnect()
-        self.assertIn({'t': 'peer_left'}, guest.poll_control())
-        self.assertIsNone(relay.rooms.get(code))
+        # the departure is stamped with the leaver's index so the host can
+        # tell WHICH player left (audit P2-13)
+        self.assertIn({'t': 'peer_left', 'from': 0}, guest.poll_control())
+        # parity with the wire relay: a room dies only when EMPTY - the
+        # game's host_left event handles the party
+        self.assertIn(code, relay.rooms)
         host.send({'t': 'delta'})          # stale send after disconnect
         self.assertEqual(guest.poll(), [])
+        # the last member leaving prunes the room
+        guest.disconnect()
+        self.assertIsNone(relay.rooms.get(code))
+
+    def test_duplicate_host_code_is_rejected(self):
+        # a second host on a live code used to REPLACE the room and
+        # orphan the party (audit P2-2)
+        relay = LocalRelay()
+        first = relay.connect()
+        code = first.host()
+        squatter = relay.connect()
+        self.assertIsNone(squatter.host(code))
+        self.assertIn({'t': 'error', 'msg': 'room code in use'},
+                      squatter.poll_control())
+        # the original room is untouched
+        guest = relay.connect()
+        guest.join(code)
+        self.assertTrue(guest.connected)
 
     def test_unconnected_send_is_a_noop(self):
         relay = LocalRelay()

@@ -76,6 +76,49 @@ ABILITY_UI_ICONS = {
 
 
 class HudRenderMixin:
+    def _party_states(self) -> list:
+        """Remote party members' render states (host bookkeeping or the
+        guest's interpolated snapshots)."""
+        mp = self.mp
+        if mp.role == 'host':
+            return [s for s in mp.session.player_states({})
+                    if s.get('pid') != mp.local_pid]
+        return [s for s in mp.remote_states()
+                if s.get('pid') != mp.local_pid]
+
+    def _draw_party_panel(self, cw: int, ch: int, scale_font, scale_px):
+        """One compact frame per party member: name, level, hp bar, dead
+        tag. Drawn under the ping readout, out of the action belt's way."""
+        states = self._party_states()
+        if not states:
+            return
+        x = cw // 2 + 180
+        y = scale_px(8) + scale_px(22)
+        w = scale_px(150)
+        row_h = scale_px(20)
+        for rs in states[:7]:
+            name = str(rs.get('name', '?'))[:12]
+            level = int(rs.get('level', 1) or 1)
+            hp = max(0.0, float(rs.get('hp', 0) or 0))
+            max_hp = max(1.0, float(rs.get('max_hp', 1) or 1))
+            dead = bool(rs.get('dead'))
+            rl.draw_rectangle(x, y, w, row_h, rl.Color(0, 0, 0, 120))
+            rl.draw_rectangle_lines(x, y, w, row_h,
+                                    rl.Color(120, 200, 255, 160))
+            label = f'{name} ({level})' + ('  DEAD' if dead else '')
+            fonts.draw(label, x + scale_px(4), y + scale_px(2),
+                       scale_font(12),
+                       rl.Color(255, 90, 90, 255) if dead else rl.WHITE)
+            # hp bar strip
+            bar_y = y + row_h - scale_px(5)
+            rl.draw_rectangle(x + scale_px(4), bar_y, w - scale_px(8),
+                              scale_px(3), rl.Color(60, 20, 20, 200))
+            frac = max(0.0, min(1.0, hp / max_hp))
+            rl.draw_rectangle(x + scale_px(4), bar_y,
+                              int((w - scale_px(8)) * frac), scale_px(3),
+                              rl.Color(220, 70, 70, 255))
+            y += row_h + scale_px(4)
+
     def _draw_hud_flash(self, key: str, cx: float, top_y: float, w: float):
         """active_action.png strip centred above a HUD action slot while its
         flash timer runs."""
@@ -676,6 +719,11 @@ class HudRenderMixin:
                               pfs + scale_px(4), rl.Color(0, 0, 0, 140))
             fonts.draw(ping, cw // 2 + 180 + scale_px(4), scale_px(10),
                        pfs, rl.Color(140, 200, 255, 220))
+
+        # ── party panel (audit P1-21): names, levels, hp, dead - the
+        # party used to be invisible in-game ─────────────────────────────
+        if getattr(self, 'mp', None) is not None and self.mp.started:
+            self._draw_party_panel(cw, ch, scale_font, scale_px)
 
         # ── top-left: character info ────────────────────────────────────
         ci_x = PAD

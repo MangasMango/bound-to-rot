@@ -252,4 +252,6 @@ class MenuTransitionInputGuardTests(unittest.TestCase):
         self.assertEqual(menu._mp_room_code, 'ABCD')
         self.assertEqual(fake_game._mp_launch_context, 'guest')
         fake_game._mp_join_net.assert_called_once_with('ABCD')
-        self.assertEqual(menu.state, 'characters')
+        # the join is validated on THIS screen: the relay must confirm
+        # (poll_lobby -> 'joined') before character select (audit P1-1)
+        self.assertEqual(menu.state, 'mp_join_code')

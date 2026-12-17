@@ -7,7 +7,7 @@
 #
 # This program is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.  See the
 # GNU General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License
@@ -28,10 +28,17 @@ Wire protocol (relay side must speak this; see NetClient docstrings):
                       {"t": "join", "room": "ABCD"}
     relay  -> client: {"t": "hosted", "room": "ABCD"}
                       {"t": "joined", "room": "ABCD", "peers": N}
-                      {"t": "peer_joined"} / {"t": "peer_left"}
+                      {"t": "peer_joined", "from": idx} /
+                      {"t": "peer_left", "from": idx}
                       {"t": "data", "from": idx, "payload": {...}}
                       {"t": "error", "msg": "..."}
     client -> relay : {"t": "data", "payload": {...}}  (fanned out verbatim)
+
+`from` is the sender's room-member index (0 = host) - the relay stamps it
+on every frame it fans out so receivers can tell WHO sent a payload. The
+client exposes it as `peer_id` and attaches it to inbound payloads as
+`_from` so the session layer can bind game pids to relay identities
+(spoofing guard) and match `peer_left` to a departing player.
 
 Threading model: an asyncio loop runs in ONE daemon thread; the game loop
 (the raylib thread) talks to it through a thread-safe queue.Queue
@@ -56,6 +63,9 @@ import websockets
 # Wire-protocol guards (relay + codec): nothing legitimate approaches these.
 MAX_MSG_BYTES = 64 * 1024
 MAX_NESTING_DEPTH = 16
+CONNECT_TIMEOUT_S = 10.0     # a relay that never answers is an error, not a hang
+RECV_Q_CAP = 512             # inbound payload cap: drop the OLDEST on overflow
+CTRL_Q_CAP = 128
 
 ROOM_CODE_CHARS = string.ascii_uppercase
 
@@ -105,6 +115,26 @@ def relay_url(default='ws://localhost:9001', dotenv_path=None):
     except (OSError, ValueError):
         pass
     return default
+
+
+_URL_CACHE = {'url': None}
+
+
+def relay_url_cached() -> str:
+    """The relay endpoint, resolved ONCE per process.
+
+    The MP screens draw this every render frame; the uncached `relay_url`
+    re-reads .env + relay.json (and mutates os.environ) per call - per-frame
+    disk I/O. Call `relay_url_cache_refresh()` after editing the config."""
+    if _URL_CACHE['url'] is None:
+        _URL_CACHE['url'] = relay_url()
+    return _URL_CACHE['url']
+
+
+def relay_url_cache_refresh() -> str:
+    """Re-read the config (explicit action only) and refresh the cache."""
+    _URL_CACHE['url'] = relay_url()
+    return _URL_CACHE['url']
 
 
 _RELAY_CONFIG_PATH = None
@@ -197,6 +227,10 @@ class NetClient:
     `poll()` returns game payloads only - control frames (hosted/joined/
     peer_joined/peer_left/error) surface through `poll_control()` so the
     lobby UI can react without the game loop caring.
+
+    Diagnostics: `stats` counts frames sent/received and every dropped or
+    oversized payload, so silent transport failures are visible on
+    /mpdebug dump instead of guessed at.
     """
 
     def __init__(self, url: str):
@@ -204,9 +238,13 @@ class NetClient:
         self.role = None            # 'host' | 'guest' | None
         self.room = None
         self.connected = False
-        self._recv_q: queue.Queue = queue.Queue()
-        self._ctrl_q: queue.Queue = queue.Queue()
-        self._send_q: 'asyncio.Queue[dict]' = None
+        self.peer_id = None         # our room-member index (stamped by the relay)
+        self.stats = {'sent': 0, 'recv': 0, 'dropped_oversize': 0,
+                      'dropped_malformed': 0, 'send_errors': 0,
+                      'recv_overflow': 0}
+        self._recv_q: queue.Queue = queue.Queue(maxsize=RECV_Q_CAP)
+        self._ctrl_q: queue.Queue = queue.Queue(maxsize=CTRL_Q_CAP)
+        self._out_q: 'asyncio.Queue[dict]' = None
         self._thread = None
         self._loop = None
         self._ws = None
@@ -219,6 +257,7 @@ class NetClient:
         (generated when None); None for guests until 'joined' confirms."""
         if self._thread is not None:
             return None
+        self._closing.clear()
         self.role = role
         self.room = make_room_code() if (role == 'host' and not code) else code
         self._thread = threading.Thread(
@@ -229,14 +268,51 @@ class NetClient:
     host = lambda self, code=None: self.start('host', code)
     join = lambda self, code: self.start('guest', code)
 
+    def _put_recv(self, payload: dict):
+        """Enqueue one inbound payload; when the queue is full drop the
+        OLDEST frame (deltas are self-healing - a stale world state is
+        replaced by the next delta, and a full_sync rebuilds everything)."""
+        while True:
+            try:
+                self._recv_q.put_nowait(payload)
+                return
+            except queue.Full:
+                try:
+                    self._recv_q.get_nowait()
+                    self.stats['recv_overflow'] += 1
+                except queue.Empty:
+                    pass
+
+    def _put_ctrl(self, frame: dict):
+        """Enqueue one control frame; error frames are never dropped."""
+        while True:
+            try:
+                self._ctrl_q.put_nowait(frame)
+                return
+            except queue.Full:
+                try:
+                    dropped = self._ctrl_q.get_nowait()
+                    self.stats['recv_overflow'] += 1
+                    if dropped.get('t') == 'error':
+                        # never lose an error: retry after making room
+                        continue
+                except queue.Empty:
+                    pass
+
     def send(self, msg: dict):
-        """Queue one game message for fan-out (thread-safe)."""
-        if not self.connected:
+        """Queue one game message for fan-out (thread-safe). An oversized
+        payload is a REAL failure: it is counted and surfaced as an error
+        control frame instead of vanishing (a dropped full_sync used to
+        look exactly like an empty lobby)."""
+        if not self.connected or self._closing.is_set():
             return
         try:
             encoded = encode_msg({'t': 'data', 'payload': msg})
-        except ValueError:
+        except ValueError as exc:
+            self.stats['dropped_oversize'] += 1
+            self._put_ctrl({'t': 'error', 'msg': f'payload too large: {exc}'})
             return
+        self.stats['sent'] += 1
         asyncio.run_coroutine_threadsafe(
             self._out_q.put(encoded), self._loop)
 
@@ -259,11 +335,16 @@ class NetClient:
         return out
 
     def disconnect(self):
+        """Close the socket and stop the thread. Safe to call from any
+        state (before/after the handshake, mid-connect): the close is
+        scheduled whenever the loop is alive, not only when `connected`
+        happened to be True, and the join timeout is short so a Cancel on
+        a dead connection never stalls the game for seconds."""
         self._closing.set()
-        if self._loop is not None and self.connected:
+        if self._loop is not None and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._aclose(), self._loop)
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.5)
         self._thread = None
         self.connected = False
 
@@ -285,54 +366,80 @@ class NetClient:
             # a silently-dead session thread looked EXACTLY like an
             # empty lobby (issue #114 debugging) - surface it
             try:
-                self._ctrl_q.put({'t': 'error', 'msg': f'net: {exc}'})
+                self._put_ctrl({'t': 'error', 'msg': f'net: {exc}'})
             except Exception:
                 pass
         finally:
             self.connected = False
 
     async def _session(self):
-        async with websockets.connect(self.url, max_size=MAX_MSG_BYTES) as ws:
-            self._ws = ws
+        try:
+            ws = await asyncio.wait_for(
+                websockets.connect(self.url, max_size=MAX_MSG_BYTES,
+                                   ping_interval=20, ping_timeout=15),
+                timeout=CONNECT_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                f'relay unreachable (no answer in {CONNECT_TIMEOUT_S:.0f}s)')
+        async with ws as _ws:
+            self._ws = _ws
             hello = {'t': 'join' if self.role == 'guest' else 'host',
                      'room': self.room}
-            await ws.send(encode_msg(hello))
+            await _ws.send(encode_msg(hello))
             if self.role == 'guest':
-                self._ctrl_q.put({'t': 'connecting'})
+                self._put_ctrl({'t': 'connecting'})
             self._out_q = asyncio.Queue()
-            sender = asyncio.create_task(self._pump_out(ws))
+            sender = asyncio.create_task(self._pump_out(_ws))
             try:
-                async for raw in ws:
+                async for raw in _ws:
+                    if self._closing.is_set():
+                        break
                     msg = decode_msg(raw)
                     if msg is None:
+                        self.stats['dropped_malformed'] += 1
                         continue
+                    self.stats['recv'] += 1
                     self._on_frame(msg)
             finally:
                 sender.cancel()
 
     async def _pump_out(self, ws):
-        while True:
+        while not self._closing.is_set():
             encoded = await self._out_q.get()
-            await ws.send(encoded)
+            try:
+                await ws.send(encoded)
+            except Exception as exc:
+                # a dead socket must be visible: without this the sender
+                # task dies silently and sends vanish (full_sync included)
+                self.stats['send_errors'] += 1
+                self._put_ctrl({'t': 'error', 'msg': f'send failed: {exc}'})
+                return
 
     def _on_frame(self, msg: dict):
         t = msg.get('t')
         if t == 'data':
             payload = msg.get('payload')
             if isinstance(payload, dict):
-                self._recv_q.put(payload)
+                # bind the relay identity: `from` is our room index, and
+                # inbound payloads carry it so the session layer can
+                # verify game pids against the actual sender
+                sender = msg.get('from')
+                if isinstance(sender, int):
+                    self.peer_id = sender
+                    payload = {**payload, '_from': sender}
+                self._put_recv(payload)
             return
         if t == 'hosted':
             self.connected = True
             self.room = msg.get('room', self.room)
-            self._ctrl_q.put({'t': 'hosted', 'room': self.room})
+            self._put_ctrl({'t': 'hosted', 'room': self.room})
             return
         if t == 'joined':
             self.connected = True
-            self._ctrl_q.put({'t': 'joined', 'peers': msg.get('peers', 0)})
+            self._put_ctrl({'t': 'joined', 'peers': msg.get('peers', 0)})
             return
         if t in ('peer_joined', 'peer_left', 'error'):
-            self._ctrl_q.put(msg)
+            self._put_ctrl(msg)
 
 
 # ── local loopback (tests + offline dev) ─────────────────────────────────
@@ -355,6 +462,10 @@ class _LocalEndpoint:
         self.role = None
         self.room = None
         self.connected = False
+        self.peer_id = None
+        self.stats = {'sent': 0, 'recv': 0, 'dropped_oversize': 0,
+                      'dropped_malformed': 0, 'send_errors': 0,
+                      'recv_overflow': 0}
         self._recv_q: queue.Queue = queue.Queue()
         self._ctrl_q: queue.Queue = queue.Queue()
 
@@ -362,7 +473,13 @@ class _LocalEndpoint:
     def start(self, role, code=None):
         self.role = role
         if role == 'host':
+            if code in self._relay.rooms:
+                # parity with the wire relay: a code collision must never
+                # silently orphan the live room that owns the code
+                self._ctrl_q.put({'t': 'error', 'msg': 'room code in use'})
+                return None
             self.room = code or make_room_code()
+            self.peer_id = 0
             self._relay.rooms[self.room] = {'owner': self, 'members': [self]}
             self.connected = True
             self._ctrl_q.put({'t': 'hosted', 'room': self.room})
@@ -373,11 +490,13 @@ class _LocalEndpoint:
             return None
         self.room = code
         room['members'].append(self)
+        self.peer_id = len(room['members']) - 1
         self.connected = True
         self._ctrl_q.put({'t': 'joined', 'peers': len(room['members']) - 1})
         for member in room['members']:
             if member is not self:
-                member._ctrl_q.put({'t': 'peer_joined'})
+                member._ctrl_q.put({'t': 'peer_joined',
+                                    'from': self.peer_id})
         return None
 
     host = lambda self, code=None: self.start('host', code)
@@ -386,12 +505,13 @@ class _LocalEndpoint:
     def send(self, msg: dict):
         if not self.connected:
             return
+        self.stats['sent'] += 1
         room = self._relay.rooms.get(self.room)
         if room is None:
             return
-        for member in room['members']:
+        for idx, member in enumerate(room['members']):
             if member is not self:
-                member._recv_q.put(msg)
+                member._recv_q.put({**msg, '_from': self.peer_id})
 
     def poll(self) -> list:
         out = []
@@ -414,11 +534,13 @@ class _LocalEndpoint:
     def disconnect(self):
         room = self._relay.rooms.get(self.room)
         if room and self in room['members']:
+            my_idx = room['members'].index(self)
             room['members'].remove(self)
             for member in room['members']:
-                member._ctrl_q.put({'t': 'peer_left'})
-            if room['owner'] is self:
-                for member in room['members']:
-                    member._ctrl_q.put({'t': 'peer_left'})
+                member._ctrl_q.put({'t': 'peer_left', 'from': my_idx})
+            # parity with the wire relay: a room dies only when EMPTY -
+            # a host leaving with guests still connected keeps it alive
+            # (the game's host_left event handles the party)
+            if not room['members']:
                 self._relay.rooms.pop(self.room, None)
         self.connected = False

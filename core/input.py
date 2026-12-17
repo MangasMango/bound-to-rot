@@ -77,17 +77,18 @@ class InputMixin:
         self.audio.set_sfx_volume(s.volume / 100.0)
         self.audio.set_music_volume(s.music_volume / 100.0)
         self.audio.tick(dt)
-        # MP tick (issue #114): lobby screens drive the session (polls,
-        # full_sync handoff); the HUB also ticks when a party is live so
-        # both players see each other moving around it; a dead guest in
-        # the hub keeps draining the transport so the receive queue
-        # cannot grow unbounded
-        _mp_menu_state = getattr(self.menu_sys, 'state', '')
-        _mp_live = (getattr(self, 'mp', None) is not None
-                    and getattr(self.mp, 'started', False))
+        # MP tick (issue #114): the ONE per-frame session tick. It runs on
+        # the lobby screens (polls, full_sync handoff), whenever the game
+        # is in the hub/anima/pause with a live party, and for a dead
+        # guest in the hub (the transport must keep draining). Ticking it
+        # anywhere else as well double-broadcast every delta (P0-11/12),
+        # and skipping it while PAUSED silently froze the whole party
+        # (P1-11).
         if getattr(self, 'mp', None) is not None and (
-                _mp_menu_state in ('mp_host_lobby', 'mp_guest_wait')
-                or (_mp_live and self.state == STATE_HUB)
+                getattr(self.menu_sys, 'state', '')
+                in ('mp_host_lobby', 'mp_guest_wait', 'mp_join_code')
+                or self.state in (STATE_LOADING, STATE_HUB,
+                                    STATE_PLAYING, STATE_PAUSED)
                 or (self.mp.role == 'guest' and self.mp.local_dead)):
             self._mp_tick(dt)
         # Notification/effect timers tick in EVERY state - the hub runs
@@ -258,7 +259,15 @@ class InputMixin:
                     and not _typing_search:
                 self._combat_log_open = not self._combat_log_open
                 self._combat_log_scroll = 0
-            if not self.inv.open and not self._anima_chart_is_open():
+            # A live guest cannot cast locally: abilities would hit the
+            # guest's local COPIES of the host's enemies (rebuilt every
+            # frame), award local XP and spawn phantom loot - a free dupe
+            # and a guaranteed desync (audit P0-15).
+            _mp_guest_live = (getattr(self, 'mp', None) is not None
+                              and self.mp.role == 'guest'
+                              and self.mp.started)
+            if not self.inv.open and not self._anima_chart_is_open() \
+                    and not _mp_guest_live:
                 # NOTE: the anima Q/E tool keybinds (flares, dynamite) were
                 # removed. Q/W/E/R belong to the gem ability slots below and
                 # T is the flask - see systems/flasks.py. Both are blocked
@@ -266,7 +275,8 @@ class InputMixin:
                 for slot_id, action_id in keybinds.GEM_SLOT_ACTIONS.items():
                     if inp.key_pressed(self, _action_key(action_id)):
                         self._use_gem_ability(slot_id)
-            if inp.key_pressed(self, _action_key('flask')) and not self.inv.open \
+            if not _mp_guest_live and inp.key_pressed(self, _action_key('flask')) \
+                    and not self.inv.open \
                     and not self._anima_chart_is_open():
                 self._use_flask()
             # R: spin the cylinder early (ammo mechanic). Issue #45: the R
@@ -275,7 +285,7 @@ class InputMixin:
             # so the keypress reads on the belt.
             if inp.key_pressed('game.reload', _action_key('reload')) \
                     and not self._anima_chart_is_open() \
-                    and not _typing_search:
+                    and not _typing_search and not _mp_guest_live:
                 if 0 < self._ammo < self._ammo_max and self._reload_t <= 0:
                     self._flash_hud('R')
                     self._start_reload()

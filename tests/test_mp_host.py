@@ -25,7 +25,9 @@ import unittest
 
 from mp_host import (FFAPickups, HostSession, delta_payload,
                      enemy_brief, full_sync_payload, player_state,
-                     shared_kill_awards, shared_kill_event)
+                     rle_encode_map, shared_kill_awards,
+                     shared_kill_event)
+from mp_guest import rle_decode_map
 
 
 def _enemy(eid, x=1.0, y=1.0, health=100, state='idle', etype='skeleton'):
@@ -58,16 +60,33 @@ class PlayerStateTests(unittest.TestCase):
 class FullSyncTests(unittest.TestCase):
 
     def test_full_sync_carries_seed_chart_party_drops(self):
-        graph = {'nodes': {'1': {}}, 'edges': [[1, 2]], 'max_depth': 2}
+        graph = {'nodes': {'1': {'depth': 1, 'col': 0.0, 'row': 0.0,
+                                 'type': 'start', 'state': 'cleared'}},
+                 'edges': [[1, 2]], 'max_depth': 2,
+                 'path_cells': [[0, 0] for _ in range(500)],
+                 'edge_paths': {'1-2': [[0, 0] for _ in range(500)]}}
         players = [player_state('p1', 'Host', 'fighter', 0, 0, 100, 100, 12)]
         drops = [{'uid': 'd1', 'item': 'heart'}]
         payload = full_sync_payload(12345, 5, graph, players, drops,
                                     map_grid=[[0] * 50 for _ in range(50)])
         self.assertEqual(payload['t'], 'full_sync')
         self.assertEqual(payload['map_seed'], 12345)
-        self.assertEqual(payload['chart_graph'], graph)
+        # the graph ships COMPACT: nodes trimmed to the fields the chart
+        # reads, layout bookkeeping (path_cells/edge_paths) stripped - the
+        # full graph crossed the 64KB wire cap at depth ~45 (audit P0-24)
+        compact = payload['chart_graph']
+        self.assertNotIn('path_cells', compact)
+        self.assertNotIn('edge_paths', compact)
+        self.assertEqual(compact['edges'], [['1', '2']])
+        self.assertIn('depth', compact['nodes']['1'])
         self.assertEqual(payload['ground_items'], drops)
-        self.assertEqual(len(payload['map']), 50)
+        # the map ships RLE-packed on the wire: the 200×200 grid crossed
+        # the 64KB cap raw (a host pressing Enter Hub then errored and
+        # tore its own session down). apply_full_sync unpacks it back.
+        self.assertEqual(payload['map']['enc'], 'rle')
+        self.assertEqual(payload['map']['w'], 50)
+        decoded = rle_decode_map(payload['map'])
+        self.assertEqual(decoded, [[0] * 50 for _ in range(50)])
         self.assertTrue(_jsonable(payload))
 
 

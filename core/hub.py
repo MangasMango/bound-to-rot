@@ -30,6 +30,8 @@ from core.game import (
 class HubMixin:
         def _enter_hub(self):
             self.state  = STATE_HUB
+            self._anima = None   # a stale anima must not survive the hub
+            self.raid_running = False
             self.map    = self._build_hub_map()
             self.zombies       = []
             self.ground_items  = []
@@ -241,6 +243,21 @@ class HubMixin:
                     None if dx == 0.0 and dy == 0.0 else
                     {'t': 'move', 'dx': dx, 'dy': dy})
                 self.player_state = 'walk' if (dx or dy) else 'idle'
+                # the HOST owns our position: snap to the party payload or
+                # the guest stood frozen on its own screen forever (P0-3)
+                self._mp_apply_world()
+                # walk-over loot: claim drops we touch (P0-14); prune
+                # claims for drops that vanished (someone else won them)
+                hub_loot = (self.mp.world or {}).get('ground_items', [])
+                self.mp.prune_picks({gi.get('uid') for gi in hub_loot
+                                     if isinstance(gi, dict)})
+                for gi in hub_loot:
+                    if not isinstance(gi, dict):
+                        continue
+                    uid = gi.get('uid')
+                    if uid and math.hypot(gi.get('x', 0.0) - self.px,
+                                          gi.get('y', 0.0) - self.py) < 0.65:
+                        self.mp.queue_pick(uid)
             elif self.dest_col is not None:
                 self._walk_toward(self.dest_col, self.dest_row, dt, 1.0)
             else:
@@ -266,6 +283,12 @@ class HubMixin:
         def _update_hub_darkness(self, dt):
             """Same ramp + DPS as the anima, anchored to the hub's torch lights."""
             if self._god_mode:
+                self._hub_dark_timer = 0.0
+                return
+            if getattr(self, 'mp', None) is not None \
+                    and self.mp.role == 'guest' and self.mp.started:
+                # the host's HP is authoritative: local darkness damage
+                # would kill a guest the host never saw (audit P1-15)
                 self._hub_dark_timer = 0.0
                 return
             lights = self._hub_lights

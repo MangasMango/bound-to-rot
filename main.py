@@ -91,7 +91,22 @@ def main():
             dt = min(rl.get_frame_time(), 0.1)
 
             t0 = time.perf_counter()
-            game.update(dt)
+            try:
+                game.update(dt)
+            except Exception:
+                # One bad multiplayer frame must not end the client: tear
+                # the session down (which saves and returns to the hub)
+                # and only re-raise if the crash repeats (audit P2-15).
+                import traceback
+                traceback.print_exc()
+                if getattr(game, 'mp', None) is not None:
+                    # _mp_teardown is the canonical exit route: saves via
+                    # _mp_reset and drops back into a freshly built hub
+                    # via _enter_hub (setting game.state directly left
+                    # self.map as None and crashed the next draw).
+                    game._mp_teardown('internal error')
+                else:
+                    raise
             t1 = time.perf_counter()
 
             rl.begin_drawing()

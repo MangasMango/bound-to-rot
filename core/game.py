@@ -154,6 +154,14 @@ ARMOUR_HIT_K          = 1.0
 ARMOUR_MITIGATION_CAP = 0.90    # per-hit cap, in line with PoE's 90% ceiling
 ATTACK_RATE     = 0.6       # attacks / second
 ATTACK_DAMAGE   = 25
+
+
+def _mp_num(value, default=0.0) -> float:
+    """Coerce one untrusted wire number (relay frames are peer bytes)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
 DEATH_DURATION  = 1.1       # seconds death anim plays before removal
 RAID_DURATION   = 1800.0
 
@@ -675,6 +683,7 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         self._player_sprites = {}   # looks -> {'idle': spr, 'walk': spr, 'attack': spr}
         self.mp = None              # MpSession (issue #114 MP milestone 1)
         self._mp_kill_events = []   # monster levels awaiting the shared-XP broadcast
+        self._mp_pending_loot = []  # guest pickup entries awaiting inventory space
 
         # World prop sprites
         self._pulse_tex            = None
@@ -907,6 +916,11 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 prev='main')
 
     def _go_to_menu(self, sub='main'):
+        # leaving for the menu ends the party: the host used to keep
+        # broadcasting from the menu and the guest kept sending intents
+        # (audit P0-17)
+        if self.mp is not None:
+            self._mp_reset()
         self.state = STATE_MENU
         self.menu_sys.set_state(sub)
         self.audio.set_music_state('menu')
@@ -1218,12 +1232,20 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         elif sig == 'enter_anima':
             # MP guest (issue #114): re-entering from the hub rejoins the
             # party instead of generating a local anima
-            if self.mp is not None and self.mp.role == 'guest' \
-                    and getattr(self.mp, 'local_dead', False):
-                self.mp.net.send({'t': 'rejoin', 'pid': self.mp.local_pid})
-                self.mp.set_local_intent(None)
+            if self.mp is not None and self.mp.role == 'guest':
+                if getattr(self.mp, 'local_dead', False):
+                    self.mp.net.send({'t': 'rejoin', 'pid': self.mp.local_pid})
+                    self.mp.set_local_intent(None)
+                # a LIVING guest never generates a local anima: the party
+                # follows the host, and a private anima was a guaranteed
+                # desync (audit P0-10)
                 return
             self._enter_anima()
+        elif sig == 'save_exit_anima':
+            # pause-menu "Save & Return to Hub": bank the anima through the
+            # real exit path (it used to just _enter_hub, skipping the
+            # save, the party notice and the anima clear - audit P1-23)
+            self._exit_anima('hub')
         elif sig == 'resume':
             pre = getattr(self, '_pre_pause_state', STATE_PLAYING)
             self.state = pre
@@ -1240,6 +1262,8 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
             self.char_mgr.save()
             self._go_to_menu('main')
         elif sig == 'quit':
+            if self.mp is not None:
+                self._mp_reset()
             rl.close_window()
 
     # ── update ────────────────────────────────────────────────────────
@@ -1781,13 +1805,14 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
     def _update_game(self, dt):
         cw = rl.get_screen_width()
         ch = rl.get_screen_height()
-        if self.mp is not None:
-            self._mp_tick(dt)
-            # the teardown above may have nulled the session this tick
-            if self.mp is not None and self.mp.role == 'guest' \
-                    and self.mp.started:
-                self._mp_guest_game_update(dt)
-                return   # the guest renders the HOST's world; no local sim
+        # MP session ticks live in update()'s gate - ONE tick per frame.
+        # Ticking here as well double-broadcast every delta, drained the
+        # intent queue twice and halved every timer (audit P0-11/P0-12).
+        # The guest still runs its lean input/apply loop:
+        if self.mp is not None and self.mp.role == 'guest' \
+                and self.mp.started:
+            self._mp_guest_game_update(dt)
+            return   # the guest renders the HOST's world; no local sim
 
         # ── raid timer & wave escalation ─────────────────────────────
         if self.raid_running:
@@ -1796,7 +1821,8 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 self._trigger_wave()
         self._drain_spawn_queue(dt)
 
-        # Auto-save every 30s during gameplay
+        # Auto-save every 30s during gameplay (guests save in _mp_tick -
+        # their progress used to exist only in memory, audit P1-13)
         self._save_timer += dt
         if self._save_timer >= 30.0:
             self._save_timer = 0.0
@@ -2003,6 +2029,22 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                       'evasion': self.stats['evasion'],
                       'entropy_grace_pct': self.stats.get('entropy_grace_pct', 0.0)}
         players = [player_ref]
+        # Guest avatars fight in the SAME sim: enemies now target and hit
+        # the whole party, and the damage routes back to each avatar
+        # (before this, guests were literally untouchable and the entire
+        # death/rejoin flow was dead code - audit P0-4/P1-8).
+        avatar_pids = []
+        if self.mp is not None and self.mp.role == 'host' and self.mp.started:
+            for pid, av in self.mp.avatars.items():
+                rec = self.mp.session.players.get(pid, {})
+                if rec.get('dead'):
+                    continue   # corpses are not valid targets
+                gstats = av.get('stats') or {}
+                players.append({'x': av['x'], 'y': av['y'],
+                                'evasion': gstats.get('evasion', 20),
+                                'entropy_grace_pct': 0.0})
+                avatar_pids.append(pid)
+        damage_by_player = [] if avatar_pids else None
         # Dark charge (issue #53 review): the charge boundary is the visible
         # pool edge (pool light + personal light) - bodies past it close on
         # the light way faster. Outside a anima (hub fights) no light
@@ -2012,9 +2054,26 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
             incoming_dmg_by_type = update_zombies(
                 dt, self.zombies, players, self.map,
                 light_center=(anima['pulse_x'], anima['pulse_y']),
-                light_radius=anima.get('light_r', 0.0) + ANIMA_PERSONAL_LIGHT)
+                light_radius=anima.get('light_r', 0.0) + ANIMA_PERSONAL_LIGHT,
+                damage_by_player=damage_by_player)
         else:
-            incoming_dmg_by_type = update_zombies(dt, self.zombies, players, self.map)
+            incoming_dmg_by_type = update_zombies(
+                dt, self.zombies, players, self.map,
+                damage_by_player=damage_by_player)
+        # route the party's share of the damage to the avatars (the hp
+        # rides the next player_states payload - audit P0-5)
+        for _av_i, pid in enumerate(avatar_pids, start=1):
+            av = self.mp.avatars.get(pid)
+            if av is None or _av_i >= len(damage_by_player):
+                continue
+            av_total = sum(damage_by_player[_av_i].values())
+            if av_total <= 0:
+                continue
+            self.mp.damage_guest_avatar(pid, av_total)
+            self._spawn_dmg_number(av['x'], av['y'] - 0.4, int(av_total),
+                                   color=rl.Color(255, 120, 120, 255))
+            # an avatar at 0 hp is broadcast dead ONCE by host_tick (the
+            # guest returns to its hub and rejoins through the party)
         total_incoming = sum(incoming_dmg_by_type.values())
         if total_incoming > 0 and not self._god_mode:
             for dmg_type, amount in incoming_dmg_by_type.items():
@@ -2997,37 +3056,43 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         if len(self._combat_log) > 80:
             self._combat_log.pop(0)
 
-    def _register_enemy_kill(self, enemy=None):
-        """Single kill funnel (melee, abilities, chains, fire aura).
+    def _register_enemy_kill(self, enemy=None, killer_pid='p1'):
+        """Single kill funnel (melee, abilities, chains, fire aura, party).
 
         `enemy` is the killed enemy dict when the caller has it in scope;
         its `level` key drives the XP award (issue #31). Falls back to the
-        anima's depth-derived level when unavailable."""
-        self.tracker.kills += 1
-        now = rl.get_time()
-        if now - self._last_kill_t <= ANGEL_STREAK_WINDOW:
-            self._kill_streak += 1
-        else:
-            self._kill_streak = 0
-        self._last_kill_t = now
-        gain = ANGEL_METER_PER_KILL + min(self._kill_streak, 10)
-        self._add_angel_meter(gain)
+        anima's depth-derived level when unavailable. `killer_pid` credits
+        the killer: only the host's own kills award the HOST xp and feed
+        its streak juice - a guest's kill awards SHARED xp with the guest
+        as the killer (audit P0-22)."""
+        killer_is_host = killer_pid in (None, 'p1')
+        if killer_is_host:
+            self.tracker.kills += 1
+            now = rl.get_time()
+            if now - self._last_kill_t <= ANGEL_STREAK_WINDOW:
+                self._kill_streak += 1
+            else:
+                self._kill_streak = 0
+            self._last_kill_t = now
+            gain = ANGEL_METER_PER_KILL + min(self._kill_streak, 10)
+            self._add_angel_meter(gain)
 
-        # Streak banner juice
-        if self._kill_streak >= 1:
-            self._streak_pop_t = now
-            self._shake_timer     = max(self._shake_timer, STREAK_KILL_SHAKE)
-            self._shake_intensity = max(self._shake_intensity, 3.0)
-            title = STREAK_MILESTONES.get(self._kill_streak)
-            if title:
-                self._streak_milestone   = title
-                self._streak_milestone_t = now
-                self._shake_timer        = max(self._shake_timer, STREAK_MILESTONE_SHAKE)
-                self._shake_intensity    = max(self._shake_intensity, 6.0)
+            # Streak banner juice
+            if self._kill_streak >= 1:
+                self._streak_pop_t = now
+                self._shake_timer     = max(self._shake_timer, STREAK_KILL_SHAKE)
+                self._shake_intensity = max(self._shake_intensity, 3.0)
+                title = STREAK_MILESTONES.get(self._kill_streak)
+                if title:
+                    self._streak_milestone   = title
+                    self._streak_milestone_t = now
+                    self._shake_timer        = max(self._shake_timer, STREAK_MILESTONE_SHAKE)
+                    self._shake_intensity    = max(self._shake_intensity, 6.0)
 
-        self._award_kill_xp(enemy)
-        # shared XP (owner ruling 2026-12-04): the host queues every kill
-        # so the whole party earns it; guests get paid via host events
+            self._award_kill_xp(enemy)
+        # shared XP (owner ruling 2026-12-04): every kill is queued as
+        # (monster_level, killer_pid, killer_streak) so the whole party
+        # earns it and the killer keeps their personal streak
         if getattr(self, 'mp', None) is not None \
                 and self.mp.role == 'host':
             import core.anima_gen as _ag
@@ -3040,7 +3105,9 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
             if lvl is None:
                 lvl = _ag.effective_level(
                     (self._anima or {}).get('depth', 1))
-            self._mp_kill_events.append(lvl)
+            self._mp_kill_events.append(
+                (lvl, killer_pid if killer_pid != 'p1' else None,
+                 self._kill_streak if killer_is_host else 0))
 
     def _award_kill_xp(self, enemy=None):
         """Depth-scaled XP for a kill (issue #31): monster level from the
@@ -3066,32 +3133,64 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
     def _mp_capture(self, dt):
         """Build the host's per-tick capture: the shared world + party,
         all JSON-safe for mp_session/mp_host builders."""
+        mp = self.mp
         positions = {'p1': (self.px, self.py, self.stats['health'],
                             self.stats['max_health'], self.player_facing,
                             self.player_state, 0)}
-        if self.mp.role == 'host':
-            for pid, av in self.mp.avatars.items():
-                rec = self.mp.session.players.get(pid, {})
+        if mp.role == 'host':
+            # the wire roster used to freeze at join time (audit P1-9)
+            mp.session.set_level('p1', self.char.level)
+            for pid, av in mp.avatars.items():
                 positions[pid] = (av['x'], av['y'], av['hp'], av['max_hp'],
-                                  'S', 'idle', 0)
-        return {
-            'depth': (self._anima or {}).get('depth', 1),
-            'map': self.map,
-            'map_seed': (self._anima or {}).get('seed', 0),
-            'chart_graph': ((self._anima or {}).get('chart') or {}).get(
-                'graph', {}),
-            'zombies': self.zombies,
-            'ground_items': [],
-            'positions': positions,
-            'my_pos': (self.px, self.py),
-            'kill_events': list(self._mp_kill_events),
-            'dt': dt,
-        }
+                                  av.get('facing', 'S'),
+                                  av.get('anim', 'idle'), 0)
+        scene = 'anima' if self._anima is not None else 'hub'
+        anima = None
+        if scene == 'anima':
+            anima = {'pulse_x': self._anima.get('pulse_x', 0.0),
+                     'pulse_y': self._anima.get('pulse_y', 0.0),
+                     'light_r': self._anima.get('light_r',
+                                                ANIMA_LIGHT_RADIUS),
+                     'dark_timer': self._anima.get('dark_timer', 0.0),
+                     'state': self._anima.get('state', 'ready')}
+        # every drop gets a stable uid ONCE; the whole loot set rides the
+        # capture so guests can see and claim drops (audit P0-14)
+        for gi in self.ground_items:
+            if isinstance(gi, dict) and not gi.get('uid'):
+                gi['uid'] = mp.register_drop()
+        try:
+            return {
+                'depth': (self._anima or {}).get('depth', 1),
+                'map': self.map,
+                'map_seed': (self._anima or {}).get('seed', 0),
+                'chart_graph': ((self._anima or {}).get('chart') or {}).get(
+                    'graph', {}),
+                'zombies': self.zombies,
+                'ground_items': self.ground_items,
+                'positions': positions,
+                'my_pos': (self.px, self.py),
+                'kill_events': list(self._mp_kill_events),
+                'dt': dt,
+                'scene': scene,
+                'anima': anima,
+                # guests only need torch anchors (ambient particles) - the
+                # full decor dicts stay host-side
+                'decor': [{'type': d.get('type'), 'x': d.get('x'),
+                           'y': d.get('y')}
+                          for d in self._decor_items if isinstance(d, dict)],
+            }
+        finally:
+            # DRAIN: the queue used to grow forever and every kill was
+            # re-awarded to the party on every subsequent tick (P0-6)
+            self._mp_kill_events = []
 
     def _mp_tick(self, dt):
-        """Drive the MP session for this tick, both roles."""
+        """Drive the MP session for this tick, both roles. Called ONCE per
+        frame from update()'s gate."""
         import mp_debug
         mp = self.mp
+        if mp is None:
+            return
         mp_debug.log('tick', mp.role,
                      connected=int(bool(mp.net.connected)),
                      lobby_ready=int(bool(mp.lobby_ready)),
@@ -3110,19 +3209,50 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 mp_debug.log('wire', ev.get('t', ev.get('kind', 'event')))
                 self._mp_host_event(ev)
         else:
+            # guest autosave: shared XP and loot used to live only in
+            # memory until an explicit exit (audit P1-13)
+            self._save_timer += dt
+            if self._save_timer >= 30.0:
+                self._save_timer = 0.0
+                self.char_mgr.save()
+                self._save_notice_timer = 2.0
             for ev in mp.guest_tick(dt):
                 mp_debug.log('wire', ev.get('t', ev.get('kind', 'event')))
                 self._mp_guest_event(ev)
-                if ev.get('kind') == 'host_left':
-                    self._mp_teardown('the host left the anima')
+            while mp.chat_out:
+                name, msg = mp.chat_out.pop(0)
+                self._chat_log.append((f'<{name}> {msg}', '', rl.get_time()))
+                self._trim_chat_log()
+                kind = ev.get('kind')
+                if kind == 'host_left':
+                    self._mp_teardown('the host left the party')
                     return
-                if ev.get('kind') == 'death' \
+                if kind == 'mp_error':
+                    msg = ev.get('msg') or 'relay error'
+                    self.menu_sys._mp_join_error = msg
+                    self._mp_teardown(msg)
+                    return
+                if kind == 'death' \
                         and ev.get('pid') == mp.local_pid \
                         and not mp.local_dead:
-                    mp.local_dead = True
-                    self._log_combat('You died - re-enter the Anima '
-                                     'from the hub to rejoin', 'kill')
-                    self._enter_hub()
+                    self._mp_guest_death()
+                    return
+                if kind == 'peer_left':
+                    self._log_combat(
+                        f"{self._mp_name_of(ev.get('pid'))} left the party",
+                        'info')
+
+    def _mp_name_of(self, pid) -> str:
+        """A party member's display name, '' when unknown."""
+        mp = self.mp
+        if mp is None:
+            return str(pid or '')
+        if mp.role == 'host':
+            return str(mp.session.players.get(str(pid), {}).get('name', pid))
+        for p in (mp.world or {}).get('players', []):
+            if p.get('pid') == pid:
+                return str(p.get('name', pid))
+        return str(pid or '')
 
     def _mp_host_event(self, ev):
         """Events the host produced this tick (chat, pickups, rejoin)."""
@@ -3130,24 +3260,49 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
             self._chat_log.append(
                 (f'<{ev.get("name", "?")}> {ev.get("msg", "")}', '',
                  rl.get_time()))
+            self._trim_chat_log()
         elif ev.get('kind') == 'pickup':
-            self._log_combat(f"{ev.get('by')} picked up an item", 'info')
+            uid = str(ev.get('uid', ''))
+            for gi in list(self.ground_items):
+                if isinstance(gi, dict) and gi.get('uid') == uid:
+                    self.ground_items.remove(gi)
+            self._log_combat(
+                f"{self._mp_name_of(ev.get('by'))} picked up an item",
+                'info')
+        elif ev.get('kind') == 'rejoin':
+            self._log_combat(
+                f"{self._mp_name_of(ev.get('pid'))} rejoined the party",
+                'info')
+        elif ev.get('kind') == 'mp_error':
+            msg = ev.get('msg') or 'relay error'
+            self.menu_sys._mp_join_error = msg
+            self._mp_teardown(msg)
+
+    def _trim_chat_log(self):
+        cap = CHAT_LOG_CAP
+        if len(self._chat_log) > cap:
+            self._chat_log = self._chat_log[-cap:]
 
     def _mp_guest_event(self, ev):
         """Events the guest received: shared-XP kills, combat fx, chat,
         pickups (trust-based client saves per the standing rulings)."""
+        mp = self.mp
         kind = ev.get('kind')
-        if kind == 'kill' and getattr(self.mp, 'local_dead', False):
+        if kind == 'kill' and getattr(mp, 'local_dead', False):
             return   # a dead player earns nothing while in the hub
         if kind == 'kill':
-            gained = self.mp.guest_grant_shared_xp(ev, self.char)
+            gained = mp.guest_grant_shared_xp(ev, self.char)
+            self._log_combat(f'Shared XP +{mp.guest_local_award(ev)}',
+                             'info')
+            self.tracker.kills += 1
             if gained:
                 self._on_level_up(gained)
-                self._log_combat(f'Shared XP +{ev.get("awards", [[]])[0][1] if ev.get("awards") else 0}', 'info')
+                self.char_mgr.save()
         elif kind == 'combat':
-            target = self.mp.world.get('enemies', {}).get(
+            world = mp.world or {}
+            target = (world.get('enemies') or {}).get(
                 str(ev.get('target', '')))
-            dmg = int(ev.get('dmg', 0))
+            dmg = int(ev.get('dmg', 0) or 0)
             if target is not None:
                 if dmg <= 0:
                     self._spawn_dmg_number(target['x'], target['y'], 0,
@@ -3159,41 +3314,109 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                                            if ev.get('fx') == 'crit'
                                            else rl.WHITE,
                                            crit=ev.get('fx') == 'crit')
+        elif kind == 'enemy_dead':
+            self.audio.enemy_dead()
         elif kind == 'pickup':
-            payload = ev.get('payload') or {}
-            item_id = payload.get('item', 'heart')
-            count = int(payload.get('count', 1))
-            from systems.items import grid_auto_place
-            if grid_auto_place(self.inventory['grid'], item_id, count,
-                               cols=INV_COLS, rows=INV_ROWS):
-                self._log_combat(f'Picked up {count}x {item_id}', 'info')
+            self._mp_guest_pickup(ev)
         elif ev.get('t') == 'chat':
             self._chat_log.append(
                 (f'<{ev.get("name", "?")}> {ev.get("msg", "")}', '',
                  rl.get_time()))
-        elif kind == 'rejoin' and ev.get('pid') == self.mp.local_pid:
+            self._trim_chat_log()
+        elif kind == 'rejoin' and ev.get('pid') == mp.local_pid:
             # the host respawned us at the party: back into the anima
             self.mp.local_dead = False
             self._enter_anima_view_from_party()
-        elif kind == 'host_left':
-            pass   # handled by the tick teardown
-        elif kind == 'enemy_dead':
-            pass   # corpse handling is the renderer's business
+        elif kind == 'death':
+            self._log_combat(
+                f"{self._mp_name_of(ev.get('pid'))} died", 'info')
+
+    def _mp_guest_pickup(self, ev):
+        """One won pickup: place the REAL item entries (the legacy
+        item/count pair dropped affix data). Anything that does not fit is
+        retried every tick instead of silently vanishing (audit P1-25)."""
+        from systems.items import grid_auto_place
+        payload = ev.get('payload') or {}
+        entries = payload.get('items')
+        placed = 0
+        if entries:
+            for slot in entries:
+                try:
+                    count = max(1, int(slot.get('count', 1) or 1))
+                except (TypeError, ValueError):
+                    count = 1
+                if grid_auto_place(self.inventory['grid'],
+                                   slot.get('item', 'heart'), count,
+                                   cols=INV_COLS, rows=INV_ROWS):
+                    placed += count
+                else:
+                    self._mp_pending_loot.append(slot)
+        else:
+            item_id = payload.get('item', 'heart')
+            try:
+                count = max(1, int(payload.get('count', 1) or 1))
+            except (TypeError, ValueError):
+                count = 1
+            if grid_auto_place(self.inventory['grid'], item_id, count,
+                               cols=INV_COLS, rows=INV_ROWS):
+                placed = count
+            else:
+                self._log_combat('Inventory full - loot left on the ground',
+                                 'info')
+                self.mp.confirm_pick(ev.get('uid', ''))
+                return
+        if placed:
+            self._log_combat(f'Picked up {placed} item(s)', 'info')
+            self.tracker.loot += 1
+        self.mp.confirm_pick(ev.get('uid', ''))
+
+    def _mp_retry_pending_loot(self):
+        """Unplaced pickup entries retry until they fit (or are dropped
+        after a minute) - a full inventory used to DESTROY the item."""
+        if not self._mp_pending_loot:
+            return
+        from systems.items import grid_auto_place
+        still = []
+        for slot in self._mp_pending_loot:
+            try:
+                count = max(1, int(slot.get('count', 1) or 1))
+            except (TypeError, ValueError):
+                count = 1
+            if grid_auto_place(self.inventory['grid'],
+                               slot.get('item', 'heart'), count,
+                               cols=INV_COLS, rows=INV_ROWS):
+                self._log_combat(f'Picked up {count} item(s)', 'info')
+                self.tracker.loot += 1
+            else:
+                still.append(slot)
+        self._mp_pending_loot = still
 
     def _enter_anima_view_from_party(self):
         """Guest re-entry: reopen the anima view with the world already
         streaming from the host."""
         self.mp.local_dead = False
-        self._mp_apply_world()
         self.state = STATE_PLAYING
         self.raid_running = True
 
     def _mp_stats_snapshot(self):
+        """The local character's combat face for the wire. The base damage
+        was a hardcoded 10 while the real base is ATTACK_DAMAGE=25, and
+        the equip crit bonus was dropped (audit P0-23)."""
+        equip = self._equipped_bonuses()
         return {'accuracy': self.stats.get('accuracy', 100),
-                'attack_damage': 10.0 * self.stats.get(
-                    'attack_damage_mult', 1.0),
-                'crit_chance': self.stats.get('_crit_chance', 0.0),
-                'max_hp': self.stats.get('max_health', 100)}
+                'attack_damage': ATTACK_DAMAGE * self.stats.get(
+                    'attack_damage_mult', 1.0)
+                + self.stats.get('damage_flat', {}).get('physical', 0.0),
+                'crit_chance': min(0.75,
+                                   self.stats.get('_crit_chance', 0.0)
+                                   + equip.get('crit_chance', 0.0)),
+                'max_hp': self.stats.get('max_health', 100),
+                'evasion': self.stats.get('evasion', 20)}
+
+    def _mp_guest_pid(self) -> str:
+        """A per-client guest id. Two guests were BOTH hardcoded 'p2', so
+        their rosters, avatars and XP collapsed into one entry (P0-19)."""
+        return f'g{_rnd.randrange(0x10000):04x}'
 
     def _mp_join_net(self, code):
         """Join the ROOM as soon as Join is clicked (issue #114): the
@@ -3202,12 +3425,16 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         import mp_debug
         mp_debug.log('mp', 'join_net', code_len=len(code))
         from mp_session import MpSession
-        from net_client import NetClient, relay_url
+        from net_client import NetClient, relay_url_cached
         if self.mp is not None:
-            self.mp.net.disconnect()
-        self.mp = MpSession('guest', NetClient(relay_url()), 'p2',
-                            'Guest', 'fighter', 1,
+            try:
+                self.mp.net.disconnect()
+            except Exception:
+                pass
+        self.mp = MpSession('guest', NetClient(relay_url_cached()),
+                            self._mp_guest_pid(), 'Guest', 'fighter', 1,
                             self._mp_stats_snapshot())
+        self.mp.default_spawn = HUB_SPAWN
         self.mp.start_join(code)
         self.menu_sys._mp_join_error = None
 
@@ -3219,24 +3446,43 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
         mp_debug.log('mp', 'begin_session', role=role,
                      had_session=self.mp is not None)
         from mp_session import MpSession
-        from net_client import NetClient, relay_url
+        from net_client import NetClient, relay_url_cached
         menu = self.menu_sys
-        pending = getattr(menu, '_mp_pending_role', None) or role
         menu._mp_pending_role = None
         code = getattr(menu, '_mp_room_code', '')
         snap = self._mp_stats_snapshot()
+
+        def _drop_old_socket():
+            # a REPLACED session must not leak its socket (audit P2-6).
+            # Only for actual replacement: the guest ADOPT branch below
+            # reuses the session joined at code entry, and disconnecting
+            # it here killed the live room mid-launch - the next tick
+            # read connected=False as 'connection lost' and tore the
+            # whole party down (guest never reached the lobby/hub).
+            if self.mp is not None:
+                try:
+                    self.mp.net.disconnect()
+                except Exception:
+                    pass
+
         if role == 'host':
-            self.mp = MpSession('host', NetClient(relay_url()), 'p1',
-                                self.char.name, self.char.looks,
+            _drop_old_socket()
+            self.mp = MpSession('host', NetClient(relay_url_cached()),
+                                'p1', self.char.name, self.char.looks,
                                 self.char.level, snap)
+            self.mp.default_spawn = HUB_SPAWN
+            # the host resolves guest attacks through the REAL pipeline
+            self.mp.resolve_attack = self._mp_resolve_avatar_attack
             self.mp.start_host()
             mp_debug.log('mp', 'host_room', code=self.mp.lobby_code)
-            self.menu_sys.set_state('mp_host_lobby', prev='main')
         else:
             if self.mp is None or self.mp.role != 'guest':
-                self.mp = MpSession('guest', NetClient(relay_url()), 'p2',
+                _drop_old_socket()
+                self.mp = MpSession('guest', NetClient(relay_url_cached()),
+                                    self._mp_guest_pid(),
                                     self.char.name, self.char.looks,
                                     self.char.level, snap)
+                self.mp.default_spawn = HUB_SPAWN
                 self.mp.start_join(code)
             else:
                 # already in the room from code entry: adopt the character
@@ -3244,12 +3490,13 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 self.mp.vessel = self.char.looks
                 self.mp.level = self.char.level
                 self.mp.stats_snapshot = snap
-            self.menu_sys.set_state('mp_guest_wait', prev='main')
+        self.menu_sys._mp_join_error = None
         # The texture loader has already run in the solo flow for an
         # existing character; MP does NOT need a second load (a fresh load
         # here was the source of the "code -> hub" fall-through). If the
         # assets are missing, fall back to the load once - otherwise go
-        # straight to the menu-state lobby/wait screen.
+        # straight to the menu-state lobby/wait screen (ONE set_state -
+        # two back-to-back calls raced the fade, audit P3-6).
         if not getattr(self, '_textures_loaded', False):
             self._mp_after_load = True
             self._start_loading()
@@ -3262,83 +3509,237 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
 
     def _mp_apply_world(self):
         """Guest: project the received world view onto the local game
-        state so the normal renderer draws the host's anima."""
+        state so the normal renderer draws the host's world.
+
+        The party payload is authoritative for OUR character (position,
+        facing, anim, hp - none of it was applied before, audit P0-3/P0-5)
+        and the scene field moves the guest WITH the host (audit P0-2)."""
         world = self.mp.world
         if world is None:
             return
-        if world.get('map') is not None:
+        mine = None
+        for p in world.get('players', []):
+            if p.get('pid') == self.mp.local_pid:
+                mine = p
+                break
+        if mine is not None:
+            self.px = float(mine.get('x', self.px))
+            self.py = float(mine.get('y', self.py))
+            self.player_facing = str(mine.get('facing', self.player_facing))
+            anim = str(mine.get('anim', 'idle'))
+            self.player_state = {'walk': 'walk', 'run': 'walk',
+                                 'attack': 'attack'}.get(anim, 'idle')
+            self.stats['max_health'] = max(
+                1.0, float(mine.get('max_hp',
+                                    self.stats.get('max_health', 100))))
+            self.stats['health'] = max(
+                0.0, float(mine.get('hp', self.stats.get('health', 0))))
+            if mine.get('dead') and not self.mp.local_dead:
+                self._mp_guest_death()
+                return
+        scene = str(world.get('scene', 'hub') or 'hub')
+        if scene != 'anima':
+            # the host went back to the hub: follow (guests used to be
+            # stranded in a stale anima forever)
+            if self._anima is not None or self.state == STATE_PLAYING:
+                self._enter_hub()
+            return
+        if self.mp.local_dead:
+            return   # a dead guest waits in the hub for its rejoin
+        self._mp_apply_anima_world(world)
+
+    def _mp_apply_anima_world(self, world):
+        """The anima half of _mp_apply_world: build/refresh the anima view
+        from the host's world (map, pulse, light, chart, enemies, loot)."""
+        anima_view = world.get('anima') or {}
+        depth = max(1, int(world.get('depth', 1) or 1))
+        graph = world.get('chart_graph') or {}
+        fresh = self._anima is None
+        if fresh:
+            light_r = max(1.0, float(anima_view.get(
+                'light_r', ANIMA_LIGHT_RADIUS)))
+            # every key the renderer and flow read - the fabricated dict
+            # used to miss light_r and crash the first anima frame (P0-13)
+            self._anima = {
+                'state': 'ready', 'depth': depth, 'node': None,
+                'enemy_ids': set(), 'pending_rewards': [],
+                'pulse_x': float(anima_view.get('pulse_x', 0.0)),
+                'pulse_y': float(anima_view.get('pulse_y', 0.0)),
+                'light_r': light_r, '_base_light_r': light_r,
+                'darkness_dps': ANIMA_DARKNESS_DPS * (1.0 + depth * 0.3),
+                'dark_timer': float(anima_view.get('dark_timer', 0.0)),
+                'relics': [], '_cracked_cells': [], 'hidden_wings': {},
+                'chart': {'graph': graph} if graph else None,
+            }
+            self._ensure_darkness_rt()
+            self._refill_flasks()
+            self._sync_weather(depth=depth)
+        else:
+            self._anima['depth'] = depth
+            self._anima['pulse_x'] = float(anima_view.get(
+                'pulse_x', self._anima['pulse_x']))
+            self._anima['pulse_y'] = float(anima_view.get(
+                'pulse_y', self._anima['pulse_y']))
+            self._anima['light_r'] = max(1.0, float(anima_view.get(
+                'light_r', self._anima.get('light_r',
+                                           ANIMA_LIGHT_RADIUS))))
+            self._anima['_base_light_r'] = self._anima['light_r']
+            self._anima['dark_timer'] = float(anima_view.get(
+                'dark_timer', self._anima.get('dark_timer', 0.0)))
+            # the party chart is refreshed on EVERY sync - it used to
+            # freeze at the first apply (audit P1-14)
+            if graph:
+                self._anima['chart'] = {'graph': graph}
+        if graph:
+            # rebuild the bend waypoints the chart screen draws (the
+            # compact wire graph strips them, audit P0-24)
+            from mp_host import expand_chart_graph
+            self._anima.setdefault('chart', {})
+            self._anima['chart']['graph'] = expand_chart_graph(
+                dict(graph))
+        if world.get('map') is not None and world['map'] is not self.map:
             self.map = world['map']
-        self._anima = self._anima or {
-            'depth': world.get('depth', 1), 'state': 'ready',
-            'chart': world.get('chart_graph') and
-                     {'graph': world['chart_graph']},
-            'pulse_x': 0, 'pulse_y': 0, 'dark_timer': 0.0,
-        }
-        self._anima['depth'] = world.get('depth', 1)
+            decor = world.get('decor') or []
+            if decor:
+                self._decor_items = decor
+            self.iso.generate_props(self.map)
+            self.iso.clear_props_around(self.px, self.py, 3)
+            self._sync_weather(depth=depth)
         # enemies: the host's world, projected into zombie dicts the
-        # renderer already understands
+        # renderer already understands (real stats from the briefs - the
+        # fabricated accuracy/evasion/level are gone, audit P3-5)
         zs = []
-        for brief in world.get('enemies', {}).values():
+        for brief in (world.get('enemies') or {}).values():
+            if not isinstance(brief, dict):
+                continue
             zs.append({
-                'id': brief.get('id', ''), 'enemy_type': brief.get(
-                    'type', 'skeleton'),
+                'id': brief.get('id', ''),
+                'enemy_type': brief.get('type', 'skeleton'),
                 'x': brief.get('x', 0.0), 'y': brief.get('y', 0.0),
                 'health': brief.get('hp', 0),
                 'max_health': brief.get('max_hp', 1),
                 'state': brief.get('state', 'idle'),
-                'accuracy': 100, 'evasion': 20, 'frame': 0,
-                'anim_timer': 0.0, 'facing_x': 1.0, 'facing_y': 0.0,
+                'accuracy': brief.get('accuracy', 100),
+                'evasion': brief.get('evasion', 20),
+                'level': brief.get('level', 1),
+                'frame': 0, 'anim_timer': 0.0,
+                'facing_x': 1.0, 'facing_y': 0.0,
             })
         self.zombies = zs
-        # the local player is HOST-simulated: snap to our own pid state
-        for p in world.get('players', []):
-            if p.get('pid') == self.mp.local_pid:
-                self.px, self.py = float(p.get('x', 0.0)), float(p.get('y', 0.0))
-                self.player_facing = p.get('facing', 'S')
-                self.player_state = ('walk' if p.get('anim') == 'run'
-                                     else 'idle')
+        # loot: mirror the host's ground drops (uids preserved)
+        wis = world.get('ground_items')
+        if wis is not None and wis != self.ground_items:
+            self.ground_items = [gi for gi in wis if isinstance(gi, dict)]
+        if self.state != STATE_PLAYING:
+            self._enter_anima_view_from_party()
 
     def _mp_guest_enter(self):
         """Guest: the world arrived (full_sync) - start at the HUB."""
         self.mp.local_dead = False
         self._enter_hub()
         self._mp_apply_world()
+        # the menu stands down: the lobby screens must stop ticking the
+        # session or the host runs it twice per frame (audit P0-11)
+        self.menu_sys.state = 'mp_game'
 
     def _start_mp_hub(self):
         """Host's Launch button: enter the hub with the MP session live.
         Both players then walk to the hub portal and enter the anima
         together (owner ruling 2026-12-10 - no one starts inside it)."""
         self._enter_hub()
+        self.menu_sys.state = 'mp_game'
 
     def _mp_guest_game_update(self, dt):
-        """The guest's lean in-game loop: MP tick, input → intents, own
-        avatar snapped from host states. NO local combat/AI/anima sim."""
+        """The guest's lean in-game loop: input → intents, own avatar
+        snapped from host states. NO local combat/AI/anima sim."""
         self.anim_time += dt
-        for ev in self.mp.guest_tick(dt):
-            self._mp_guest_event(ev)
         self._mp_apply_world()
+        self._mp_retry_pending_loot()
+        if self.state != STATE_PLAYING or self.mp is None:
+            return
+        # cooldown HUD tick (the guest used to skip it: flasks stayed on
+        # cooldown forever and ability icons read ready, audit P3-15)
+        for k in self._ability_cds:
+            self._ability_cds[k] = max(0.0, self._ability_cds[k] - dt)
+        for k in self._gem_cds:
+            self._gem_cds[k] = max(0.0, self._gem_cds[k] - dt)
+        self._flask_cd = max(0.0, self._flask_cd - dt)
+        self._second_wind_cooldown = max(0.0,
+                                         self._second_wind_cooldown - dt)
+        self.audio.update(dt, self.zombies, self.player_state == 'walk',
+                          False)
 
-        # input: right-click sets a move destination, the intent follows it
-        if rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_RIGHT):
+        cw = rl.get_screen_width()
+        ch = rl.get_screen_height()
+        hud_click = self._hud_over_action(rl.get_mouse_x(), rl.get_mouse_y())
+        # right-click move: project the click, wall-check it like the solo
+        # path (a guest used to spam blocked move intents forever, P3-9)
+        if not self.inv.open and not hud_click \
+                and inp.mouse_pressed(self, rl.MOUSE_BUTTON_RIGHT):
             mx, my = rl.get_mouse_x(), rl.get_mouse_y()
-            tile_col, tile_row = self.iso.screen_to_world(mx, my, rl.get_screen_width(), rl.get_screen_height())
-            if math.hypot(tile_col - self.px, tile_row - self.py) >= 0.1:
+            tile_col, tile_row = self.iso.screen_to_world(mx, my, cw, ch)
+            tc, tr = int(tile_col), int(tile_row)
+            is_wall = (0 <= tc < len(self.map)
+                       and 0 <= tr < len(self.map[0])
+                       and self.map[tc][tr] != 0) if self.map else False
+            if not is_wall and math.hypot(tile_col - self.px,
+                                          tile_row - self.py) >= 0.1:
                 self.dest_col, self.dest_row = tile_col, tile_row
                 self.click_marker = {'col': tile_col, 'row': tile_row,
                                      'timer': 0.6}
                 self._flash_hud('move')
-        # left-click attack: the intent carries the cursor's world point;
-        # the host resolves it against the enemy nearest that point
-        if rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_LEFT) \
-                and not self._hud_over_action(rl.get_mouse_x(),
-                                              rl.get_mouse_y()):
+        # left-click attack: the guest pre-rolls its own hit/crit
+        # (trust-based, standing rulings) and carries its REAL typed
+        # breakdown; the host applies ranges, mitigation and the kill
+        # funnel (audit P0-23/P0-22)
+        if not self.inv.open and not self._minimap_open and not hud_click \
+                and inp.mouse_pressed(self, rl.MOUSE_BUTTON_LEFT):
             mx, my = rl.get_mouse_x(), rl.get_mouse_y()
-            tile_col, tile_row = self.iso.screen_to_world(
-                mx, my, rl.get_screen_width(), rl.get_screen_height())
-            self.player_state = 'attack'
-            self._flash_hud('attack')
-            self.mp.set_local_intent(
-                {'t': 'attack', 'tx': tile_col, 'ty': tile_row})
+            tile_col, tile_row = self.iso.screen_to_world(mx, my, cw, ch)
+            best, bd = None, None
+            for brief in (self.mp.world or {}).get('enemies', {}).values():
+                if not isinstance(brief, dict) or brief.get('hp', 0) <= 0:
+                    continue
+                d = math.hypot(brief.get('x', 0.0) - tile_col,
+                               brief.get('y', 0.0) - tile_row)
+                if bd is None or d < bd:
+                    best, bd = brief, d
+            if best is not None and bd <= 1.5:
+                from systems import combat as combat_mod
+                equip = self._equipped_bonuses()
+                breakdown, ranged = self._shot_breakdown(equip)
+                crit_chance = min(0.75,
+                                  self.stats.get('_crit_chance', 0.0)
+                                  + equip.get('crit_chance', 0.0))
+                result = combat_mod.resolve_attack(
+                    self.stats.get('accuracy', 100),
+                    {'evasion': best.get('evasion', 20)},
+                    ranged, crit_chance=crit_chance)
+                self.player_state = 'attack'
+                self._flash_hud('attack')
+                self.mp.queue_local_intent({
+                    't': 'attack', 'tx': best.get('x', 0.0),
+                    'ty': best.get('y', 0.0),
+                    'breakdown': breakdown,
+                    'pen': dict(self.stats.get('penetration_pct', {})),
+                    'evaded': bool(result.get('evaded')),
+                    'crit': bool(result.get('crit'))})
+        # walk-over loot: ask the host for drops we touch (FFA-resolved
+        # host-side; the guest used to have no pickup path at all, P0-14)
+        for gi in (self.mp.world or {}).get('ground_items', []):
+            if not isinstance(gi, dict):
+                continue
+            uid = gi.get('uid')
+            if uid and math.hypot(gi.get('x', 0.0) - self.px,
+                                  gi.get('y', 0.0) - self.py) < 0.65:
+                self.mp.queue_pick(uid)
+        alive_uids = {gi.get('uid')
+                      for gi in (self.mp.world or {}).get('ground_items', [])
+                      if isinstance(gi, dict)}
+        self.mp.prune_picks(alive_uids)
+        # movement: the CONTINUOUS slot (replaced each frame) - attack and
+        # pick intents queue separately so a click is never thrown away
+        # (audit P1-16)
         dx = dy = 0.0
         if self.dest_col is not None:
             ddx, ddy = self.dest_col - self.px, self.dest_row - self.py
@@ -3349,45 +3750,126 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 self.dest_col = self.dest_row = None
         move_intent = (None if dx == 0.0 and dy == 0.0
                        else {'t': 'move', 'dx': dx, 'dy': dy})
-        if move_intent is not None:
-            self.mp.set_local_intent(move_intent)
+        self.mp.set_local_intent(move_intent)
+
+    def _mp_resolve_avatar_attack(self, pid, av, intent, zombies, grid):
+        """Host-side resolution of one guest attack (the MpSession
+        `resolve_attack` hook): the guest pre-rolls its own hit/crit and
+        carries its REAL typed breakdown; the host enforces range, applies
+        the shared mitigation pipeline and runs the kill funnel - none of
+        which ran before, so guest kills paid no XP, spawned no loot and
+        left immortal corpses (audit P0-22/P0-23/P1-5)."""
+        from mp_session import AVATAR_ATTACK_RANGE
+        tx = _mp_num(intent.get('tx'), av['x'])
+        ty = _mp_num(intent.get('ty'), av['y'])
+        best, bd = None, None
+        for z in zombies:
+            if not isinstance(z, dict) or z.get('health', 0) <= 0:
+                continue
+            try:
+                zx, zy = float(z['x']), float(z['y'])
+            except (TypeError, ValueError, KeyError):
+                continue
+            dc = math.hypot(zx - tx, zy - ty)
+            da = math.hypot(zx - av['x'], zy - av['y'])
+            # the click must be near a target AND in reach of the avatar -
+            # click-point resolution used to ignore the avatar entirely
+            if dc > 1.5 or da > AVATAR_ATTACK_RANGE:
+                continue
+            if bd is None or dc < bd:
+                best, bd = z, dc
+        if best is None:
+            return None
+        eid = str(best.get('id', ''))
+        if intent.get('evaded'):
+            self._spawn_dmg_number(best['x'], best['y'], 0,
+                                   color=rl.Color(180, 180, 180, 200))
+            return {'t': 'event', 'kind': 'combat', 'pid': pid,
+                    'target': eid, 'dmg': 0, 'fx': 'miss'}
+        breakdown = intent.get('breakdown') or {'physical': 0}
+        pen = intent.get('pen') or {}
+        crit = bool(intent.get('crit'))
+        dealt = self._apply_typed_attack(best, breakdown, pen)
+        if crit and dealt > 0:
+            self._spawn_crit_sparkles(best['x'], best['y'])
+        ev = {'t': 'event', 'kind': 'combat', 'pid': pid, 'target': eid,
+              'dmg': dealt, 'fx': 'crit' if crit else 'hit'}
+        if best['health'] <= 0:
+            # the GUEST's kill: shared XP (killer = the guest), drops, a
+            # cullable corpse and a tracker hit - via the same funnel the
+            # host's own kills use
+            self._log_combat(
+                f"Killed {enemy_display_name(best.get('enemy_type'))} "
+                f"(party)", 'kill')
+            self._register_enemy_kill(best, killer_pid=pid)
+            best['death_timer'] = 0.0
+            self._spawn_enemy_drops(best['x'], best['y'],
+                                    best.get('enemy_type', 'skeleton'))
+        return ev
+
+    def _mp_guest_death(self):
+        """A guest died (host broadcast): the SAME death contract as solo -
+        XP penalty, full refill, hub - instead of a bare _enter_hub that
+        skipped all of it (audit P2-4)."""
+        import systems.xp as xp
+        self.mp.local_dead = True
+        lost = xp.death_penalty(self.char)
+        self._log_combat('You died - re-enter the Anima from the hub '
+                         'to rejoin', 'kill')
+        self._enter_hub()
+        # DEATH IS A FULL REFILL POINT (owner ruling 2026-11-17)
+        self.stats['health'] = self.stats['max_health']
+        self.stats['energy_shield'] = self.stats.get('max_energy_shield',
+                                                     0.0)
+        self._ammo = self._ammo_max
+        self._reload_t = 0.0
+        self._reload_total = 0.0
+        self._orb_spin = 0.0
+        self.hit_flash = 0.0
+        self._death_notice = {'lost': int(lost), 'timer': 6.0}
+        self.char_mgr.save()
+
+    def _mp_reset(self, reason: str = 'session ended'):
+        """The ONE multiplayer teardown path (audit P2-14): disconnect,
+        notify, save and clear every scrap of MP state. Every exit route
+        (back-out, cancel, main menu, quit, teardown) calls this - the old
+        per-path partial cleanups leaked sockets and hijacked later solo
+        plays (audit P0-16/P0-17/P2-6)."""
+        mp = self.mp
+        if mp is not None:
+            try:
+                if mp.role == 'host':
+                    mp.net.send({'t': 'event', 'kind': 'host_left'})
+            except Exception:
+                pass
+            try:
+                mp.net.disconnect()
+            except Exception:
+                pass
+        self.mp = None
+        self._mp_launch_context = None
+        self._mp_kill_events = []
+        self._mp_pending_loot = []
+        menu = self.menu_sys
+        menu._mp_pending_role = None
+        menu._mp_room_code = ''
+        menu._mp_join_error = None
+        menu._mp_code_input = None
+        if menu.state in ('mp_host_lobby', 'mp_guest_wait',
+                          'mp_join_code', 'characters'):
+            menu.state = 'mp_menu'
+        try:
+            self.char_mgr.save()
+        except Exception:
+            pass
 
     def _mp_teardown(self, reason: str):
         """The session ended (host left / connection lost): back to the
         hub with a combat-log notice."""
         self._log_combat(f'Multiplayer: {reason}', 'info')
-        self.mp = None
-
-    def _mp_start_host(self):
-        """Menu action: become a relay host (lobby until Start)."""
-        from mp_session import MpSession
-        from net_client import relay_url
-        self.mp = MpSession(
-            'host', __import__('net_client').NetClient(relay_url()),
-            'p1', self.char.name, self.char.looks, self.char.level,
-            {'accuracy': self.stats['accuracy'],
-             'attack_damage': self.stats.get('attack_damage_mult', 1.0)
-                              * 10.0,
-             'crit_chance': self.stats.get('_crit_chance', 0.0),
-             'max_hp': self.stats['max_health']})
-        self.mp.start_host()
-        self._prev = 'main'
-        self.state = 'mp_host'
-
-    def _mp_start_join(self, code):
-        from mp_session import MpSession
-        from net_client import relay_url
-        self.mp = MpSession(
-            'guest', __import__('net_client').NetClient(relay_url()),
-            'p2', self.char.name, self.char.looks, self.char.level,
-            {'accuracy': self.stats['accuracy'],
-             'attack_damage': self.stats.get('attack_damage_mult', 1.0)
-                              * 10.0,
-             'crit_chance': self.stats.get('_crit_chance', 0.0),
-             'max_hp': self.stats['max_health']})
-        self.mp.start_join(code)
-        self._prev = 'main'
-        self.state = 'mp_join'
+        self._mp_reset(reason)
+        if self.state in (STATE_PLAYING, STATE_PAUSED):
+            self._enter_hub()
 
     def _on_level_up(self, gained: int):
         """Level-up juice + recalc: +1 attribute point per level (issue #31).
@@ -4142,6 +4624,22 @@ class Game(InputMixin, HubMixin, AnimaFlowMixin, HubRenderMixin, HudRenderMixin,
                 for row in rows:
                     self._chat_log.append(('  ' + row, '',
                                            time.perf_counter()))
+                # transport diagnostics (audit P3-11): silent drops used to
+                # be invisible - oversize frames, malformed frames, queue
+                # overflows and send failures now count here
+                mp = self.mp
+                if mp is not None and hasattr(mp.net, 'stats'):
+                    st = mp.net.stats
+                    self._chat_log.append((
+                        '  net: sent={} recv={} oversize={} malformed={} '
+                        'overflow={} send_err={}'.format(
+                            st['sent'], st['recv'], st['dropped_oversize'],
+                            st['dropped_malformed'], st['recv_overflow'],
+                            st['send_errors']), '', time.perf_counter()))
+                    self._chat_log.append((
+                        f'  room={mp.lobby_code} pid={mp.local_pid} '
+                        f'peers={mp.peer_count} ping={mp.ping_ms:.0f}ms',
+                        '', time.perf_counter()))
                 output = f'MP flow log: {len(rows)} events'
         elif command == 'help':
             output = '/god  /heal  /kill  /give <item> [n|rarity]  /zoom <n>  /horde <1..10>  /dmg'

@@ -27,6 +27,9 @@ from core.game import _rnd, _pick_enemy_dmg_type
 class AnimaFlowMixin:
         def _open_anima_panel(self):
             """Open the Anima panel (node chooser popup) from the Hub heart."""
+            if getattr(self, 'mp', None) is not None \
+                    and self.mp.role == 'guest' and self.mp.started:
+                return   # guests follow the host's descents (audit P0-10)
             import entities.progression as _prog
             from ui.anima_chart import AnimaChartScreen
 
@@ -351,11 +354,10 @@ class AnimaFlowMixin:
             _prog.save_anima_data(self.char.id, snapshot)
 
         def _exit_anima(self, destination='hub'):
-            # MP (issue #114): the host leaving the anima ends it for the
-            # whole party - guests tear down to their own hubs
-            if getattr(self, 'mp', None) is not None \
-                    and self.mp.role == 'host' and self.mp.started:
-                self.mp.net.send({'t': 'event', 'kind': 'host_left'})
+            # MP: leaving the anima does NOT end the session - the world's
+            # scene flips to 'hub' and the whole party follows (owner
+            # ruling: no permadeath, rejoin from the hub). host_left is
+            # reserved for actually ending the session (_mp_reset).
             self._close_anima_anima_panel()
             self.raid_running = False
             # Save anima state so we can resume later. The snapshot is a deep copy

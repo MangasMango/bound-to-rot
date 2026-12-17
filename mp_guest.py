@@ -35,21 +35,80 @@ the integration phase.
 import time
 
 RENDER_DELAY = 0.10      # seconds behind the host (standard snapshot interp)
-DEATH_TOMBSTONE_TICKS = 2   # deltas a dead enemy lingers before removal
+MAX_DEAD_SEEN = 512      # death-tombstone cap (long runs must not grow)
+
+
+def rle_decode_map(wire) -> list:
+    """Inverse of mp_host.rle_encode_map: {'enc':'rle','w','h','runs'}
+    back into the [col][row] wall grid. Raw grids ('enc':'raw') and bare
+    legacy grids pass through unchanged."""
+    if not isinstance(wire, dict):
+        return wire                      # legacy raw grid (pre-RLE host)
+    if wire.get('enc') == 'raw':
+        return wire.get('grid') or []
+    w = max(1, int(wire.get('w', 1)))
+    h = max(1, int(wire.get('h', 1)))
+    runs = wire.get('runs') or []
+    flat = [0] * (w * h)
+    idx = 0
+    for i in range(0, len(runs) - 1, 2):
+        v = 1 if runs[i] else 0
+        n = max(0, int(runs[i + 1]))
+        flat[idx:idx + n] = [v] * n
+        idx += n
+    return [flat[c * h:(c + 1) * h] for c in range(w)]
 
 
 def apply_full_sync(payload) -> dict:
     """Consume a full_sync: everything a joining guest needs. Returns the
-    guest's world view (JSON-safe); the game glue regenerates rooms from
-    `map_seed` and loads `chart_graph` into the chart UI."""
+    guest's world view (JSON-safe): the host's live map grid, the compact
+    chart graph, the party, the CURRENT enemy roster (the delta stream
+    only carries changes - a baseline is what makes a mid-fight join
+    see the room instead of nothing, audit P0-25) and the ground drops."""
+    enemies = {}
+    for brief in payload.get('enemies') or []:
+        try:
+            eid = str(brief.get('id', ''))
+        except AttributeError:
+            continue
+        if not eid or float(brief.get('hp', 1)) <= 0:
+            continue
+        enemies[eid] = _enemy_view(brief)
     return {
         'map_seed': int(payload.get('map_seed', 0)),
-        'map': payload.get('map'),     # the host's live grid (exact sync)
+        'map': rle_decode_map(payload.get('map')),
+        # ^ the host's live grid (exact sync), RLE-unpacked from the wire
         'depth': int(payload.get('depth', 1)),
         'chart_graph': payload.get('chart_graph') or {},
         'players': list(payload.get('players') or []),
         'ground_items': list(payload.get('ground_items') or []),
-        'enemies': {},          # id -> brief (rebuilt from deltas)
+        'enemies': enemies,             # id -> brief (baselined + deltas)
+        'scene': str(payload.get('scene', 'hub') or 'hub'),
+        'anima': payload.get('anima'),
+        'decor': list(payload.get('decor') or []),
+    }
+
+
+def _enemy_view(brief) -> dict:
+    """One projected enemy the game glue can draw. Every numeric field is
+    coerced - the relay transports untrusted peer bytes and a malformed
+    brief must never raise into the game loop (audit P0-27)."""
+    def _num(v, d):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return float(d)
+    return {
+        'id': str(brief.get('id', '')),
+        'type': str(brief.get('type', 'skeleton')),
+        'x': _num(brief.get('x'), 0.0),
+        'y': _num(brief.get('y'), 0.0),
+        'hp': _num(brief.get('hp'), 0.0),
+        'max_hp': _num(brief.get('max_hp'), 1.0),
+        'state': str(brief.get('state', 'idle')),
+        'accuracy': _num(brief.get('accuracy'), 100.0),
+        'evasion': _num(brief.get('evasion'), 20.0),
+        'level': _num(brief.get('level'), 1.0),
     }
 
 
@@ -58,29 +117,38 @@ def apply_delta(world: dict, delta) -> list:
     events (kill/pickup/death/rejoin) for the game to react to."""
     events = []
     seen_dead = world.setdefault('_dead_seen', {})
+    enemies = world.setdefault('enemies', {})   # deltas can beat full_sync
     for brief in delta.get('enemies') or []:
         eid = str(brief.get('id', ''))
         if not eid:
             continue
-        if brief.get('state') == 'dead' or float(brief.get('hp', 1)) <= 0:
+        try:
+            dead = (brief.get('state') == 'dead'
+                    or float(brief.get('hp', 1)) <= 0)
+        except (TypeError, ValueError):
+            dead = False
+        if dead:
             seen_dead[eid] = seen_dead.get(eid, 0) + 1
             if seen_dead[eid] == 1:      # first sighting of the death
                 events.append({'kind': 'enemy_dead', 'id': eid})
-            if seen_dead[eid] >= DEATH_TOMBSTONE_TICKS:
-                world['enemies'].pop(eid, None)
+            # the host broadcasts the death exactly ONCE and then
+            # tombstones it - waiting for a second brief that never comes
+            # left every killed enemy as an immortal ghost in the guest's
+            # world (audit P0-28). Remove on the first sighting.
+            enemies.pop(eid, None)
             continue
         seen_dead.pop(eid, None)
-        world['enemies'][eid] = {
-            'id': eid,
-            'type': brief.get('type', 'skeleton'),
-            'x': float(brief.get('x', 0.0)),
-            'y': float(brief.get('y', 0.0)),
-            'hp': float(brief.get('hp', 0)),
-            'max_hp': float(brief.get('max_hp', 1)),
-            'state': brief.get('state', 'idle'),
-        }
+        enemies[eid] = _enemy_view(brief)
+    while len(seen_dead) > MAX_DEAD_SEEN:
+        seen_dead.pop(next(iter(seen_dead)))
     world['players'] = list(delta.get('players') or world.get('players', []))
     world['depth'] = int(delta.get('depth', world.get('depth', 1)))
+    if 'ground_items' in delta and delta.get('ground_items') is not None:
+        world['ground_items'] = list(delta['ground_items'])
+    if 'scene' in delta and delta.get('scene') is not None:
+        world['scene'] = str(delta['scene'])
+    if delta.get('anima') is not None:
+        world['anima'] = delta['anima']
     for ev in delta.get('events') or []:
         if isinstance(ev, dict):
             events.append(ev)
@@ -142,7 +210,10 @@ class RemotePlayers:
     @staticmethod
     def _interp(snaps, rt):
         if len(snaps) == 1 or rt <= snaps[0][0]:
-            return snaps[-1] if rt < snaps[0][0] else snaps[-1]
+            # before the buffer head: play the OLDEST snapshot - jumping to
+            # the newest teleported every remote character the moment a
+            # feed landed (audit P1-7)
+            return snaps[0]
         for i in range(len(snaps) - 1):
             t0, t1 = snaps[i][0], snaps[i + 1][0]
             if t0 <= rt <= t1:

@@ -77,8 +77,9 @@ class GuestButtonFlowTests(unittest.TestCase):
             _mp_stats_snapshot=lambda: {'accuracy': 400, 'attack_damage': 8,
                                         'crit_chance': 0.0, 'max_hp': 100},
             _mp_join_net=None, _mp_begin_session=None,
-            _start_loading=mock.Mock(), state_labels=[],
-            _textures_loaded=True)
+            _mp_guest_pid=lambda: 'p2',
+            _mp_reset=mock.Mock(), _start_loading=mock.Mock(),
+            state_labels=[], _textures_loaded=True)
         # wire the REAL game methods for MP (no rendering/loading)
         import core.game as game_mod
         game._mp_join_net = lambda c: game_mod.Game._mp_join_net(game, c)
@@ -107,13 +108,17 @@ class GuestButtonFlowTests(unittest.TestCase):
 
     def test_bad_code_error_returns_to_code_screen(self):
         menu = _menu_for('mp_join_code')
+        game_ns = None
         game = SimpleNamespace(
             mp=None, _mp_launch_context=None,
             _mp_join_net=mock.Mock(),
+            # the real _mp_reset nulls the session; mirror that here
+            _mp_reset=lambda *a, **k: setattr(game_ns, 'mp', None),
             char=SimpleNamespace(name='G', looks='knight', level=1),
             stats={'accuracy': 100, 'max_health': 100,
                    'attack_damage_mult': 1.0, '_crit_chance': 0.0},
             state='menu', menu_sys=menu)
+        game_ns = game
         menu.game = game
         # no host room: relay error frame surfaces on the wait screen
         net = LocalRelay().connect()

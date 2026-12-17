@@ -22,7 +22,9 @@ flow goes wrong the exact sequence is visible instead of guessed at:
 
     /mpdebug on
     ...reproduce the bug...
-    /mpdebug dump       -> prints the last 200 events
+    /mpdebug dump       -> prints the last 200 events + transport
+                           diagnostics (sent/recv/dropped counters,
+                           room, pid, peers, ping)
 
 Snapshots include: game state, menu state, MP role/connected/started,
 pending role, signal emission/consumption, relay frames, full_sync and
@@ -69,19 +71,3 @@ def dump(limit=60) -> list:
 
 def clear():
     _events.clear()
-
-
-def snapshot(game, extra=''):
-    """One-line view of the whole MP state machine at a call site."""
-    if not _enabled:
-        return
-    mp = getattr(game, 'mp', None)
-    menu = getattr(game, 'menu_sys', None)
-    log('snapshot', extra,
-        game_state=getattr(game, 'state', '?'),
-        menu=getattr(menu, 'state', '?'),
-        mp=(f'{mp.role}:{int(bool(getattr(mp.net, "connected", False)))}'
-            f':{int(bool(getattr(mp, "started", False)))}'
-            if mp is not None else 'None'),
-        pending=getattr(menu, '_mp_pending_role', None),
-        signal=getattr(menu, '_signal', None))

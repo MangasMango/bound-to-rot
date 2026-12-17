@@ -120,6 +120,10 @@ class SessionGameFlowTests(unittest.TestCase):
         host.send_full_sync()
         guest.guest_tick(0.016)
 
+        # the avatar must be IN RANGE of its target: click-point
+        # resolution now enforces the avatar's reach (audit P1-5)
+        av = host.guest_avatar('p2')
+        av['x'], av['y'] = 5.2, 5.0
         guest.set_local_intent({'t': 'attack', 'tx': 5.5, 'ty': 5.0})
         guest.guest_tick(0.05)
         host.capture(_capture(zombies=[zombie], dt=0.05))
@@ -148,8 +152,12 @@ class SessionGameFlowTests(unittest.TestCase):
         events = guest.guest_tick(0.016)
         kills = [e for e in events if e.get('kind') == 'kill']
         self.assertEqual(len(kills), 1)
-        gained = guest.guest_grant_shared_xp(kills[0], char)
-        self.assertGreater(gained, 0)
+        # grant_xp returns LEVELS gained; the local XP share is read
+        # separately (grant used to return the raw amount and fire the
+        # level-up fanfare on every kill, audit P0-7)
+        amount = guest.guest_local_award(kills[0])
+        self.assertGreater(amount, 0)
+        self.assertGreaterEqual(guest.guest_grant_shared_xp(kills[0], char), 0)
         self.assertEqual({pid for pid, _ in kills[0]['awards']}, {'p1', 'p2'})
 
     def test_pickup_intent_resolves_first_come_first_served(self):

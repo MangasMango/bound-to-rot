@@ -41,6 +41,8 @@ from entities.descend import (DESCEND_ATTRIBUTES, ATTR_CAP,
                               VESSEL_UNLOCKS, WIP_VESSELS)
 from systems.items import ITEMS, add_to_stash
 from systems import input as _inp
+from net_client import ROOM_CODE_CHARS as _ROOM_CODE_CHARS
+from net_client import relay_url_cached, relay_config_path
 from systems import keybinds as _keybinds
 
 # ── Settings persistence ──────────────────────────────────────────────
@@ -705,7 +707,7 @@ class MenuSystem:
             self._confirm_quit = False
             return
 
-        _MAIN_ITEMS = ['play', 'mp', 'dedicated', 'settings', 'quit']
+        _MAIN_ITEMS = ['play', 'mp', 'dedicated', 'settings', 'credits', 'quit']
         if _inp.key_pressed(self, rl.KEY_UP):
             self._paused_sel_idx = (self._paused_sel_idx - 1) % len(_MAIN_ITEMS)
             if _audio_ref:
@@ -725,7 +727,7 @@ class MenuSystem:
                 self._confirm_quit = True
             elif action == 'play':
                 self.state = 'play'
-            elif action == 'mp':
+            elif action == 'mp' or action == 'dedicated':
                 self._prev = 'main'
                 self.state = 'mp_menu'
 
@@ -875,12 +877,6 @@ class MenuSystem:
         self.state = 'characters'
         self._sync_char_cursor()
 
-    def _mp_start_join(self):
-        self._mp_pending_role = 'join'
-        self._prev = 'main'
-        self.state = 'characters'
-        self._sync_char_cursor()
-
     def _u_mp_menu(self, _dt):
         if self._ck_esc.pressed(rl.KEY_ESCAPE):
             self.state = 'main'
@@ -915,14 +911,51 @@ class MenuSystem:
 
     def _u_mp_join_code(self, _dt):
         """Type the 4-char room code. Buttons only (owner ruling) - Enter
-        never commits an MP action."""
+        never commits an MP action. The room is validated HERE: a bad code
+        surfaces on this screen instead of stranding the player on the
+        character screen with a dead session (audit P1-1)."""
+        if self._ck_esc.pressed(rl.KEY_ESCAPE):
+            game = getattr(self, 'game', None)
+            if game is not None:
+                game._mp_reset()
+            self.state = 'main'
+            return
         self._mp_code_input.update()
+        # the code alphabet is A-Z minus I/O - every other char used to
+        # silently build a code the relay rejects (audit P3-14)
+        buf = self._mp_code_input.buf.upper()
+        clean = ''.join(c for c in buf if c in _ROOM_CODE_CHARS)[:4]
+        if clean != self._mp_code_input.buf:
+            self._mp_code_input.buf = clean
         self._mp_join_error = getattr(self, '_mp_join_error', None)
+        game = getattr(self, 'game', None)
+        mp = self._game_mp()
+        if mp is None:
+            return
+        if mp.lobby_ready:
+            # room confirmed: pick a character. Keyed off lobby_ready, not
+            # the 'joined' poll event - the per-frame MP tick polls the
+            # same control queue FIRST and would eat the confirmation
+            # before this handler ever saw it (guest stuck on the code
+            # screen with a live room, issue #114 follow-up).
+            self.state = 'characters'
+            return
+        for ev in mp.poll_lobby():
+            if ev[0] == 'joined':
+                self.state = 'characters'   # tick not running: we saw it first
+                return
+            if ev[0] in ('error', 'timeout'):
+                self._mp_join_error = (ev[1] if ev[0] == 'error' and len(ev) > 1
+                                       else 'could not reach the relay')
+                if game is not None:
+                    game._mp_reset()
+                self._mp_code_input = _TextInput(4)
+                return
 
     def _mp_join_button(self, cw, ch, rect):
         """Drawn from _d_mp_join_code. A click commits the typed room code
-        immediately (the guest appears in the host's lobby) and moves to
-        character select; a bad code surfaces as an error on this screen."""
+        and starts the join; the screen stays up (status line) until the
+        relay confirms, then moves to character select."""
         if not _btn(rect, 'Join', 20, wood=True,
                     disabled=len(self._mp_code_input.buf.strip()) != 4):
             return
@@ -935,15 +968,23 @@ class MenuSystem:
         if game is not None:
             game._mp_launch_context = 'guest'
             game._mp_join_net(code)
-        self.state = 'characters'
 
     def _mp_join_back_button(self, rect):
         if _btn(rect, '< Back', 20, wood=True):
+            game = getattr(self, 'game', None)
+            if game is not None:
+                game._mp_reset()   # a half-joined session must not survive
             self.state = 'main'
 
     def _d_mp_join_code(self, cw: int, ch: int):
         self._draw_menu_background(cw, ch)
         left, right = gui_kit.board_page(cw, ch)
+        mp = self._game_mp()
+        if mp is not None and not mp.lobby_ready:
+            # live join status: the screen used to jump to characters with
+            # the confirmation still pending (audit P1-1)
+            fonts.draw(f"Joining {self._mp_room_code or '....'}...",
+                       int(left.x + 24), int(left.y + 124), 14, gui_kit.GOLD)
         fonts.draw('Join Game', left.x + 24, left.y + 22, 26, rl.WHITE)
         fonts.draw('Type the 4-character room code from your host:',
                    left.x + 24, left.y + 62, 14, gui_kit.MUTED)
@@ -965,9 +1006,8 @@ class MenuSystem:
         err = getattr(self, '_mp_join_error', None)
         if err:
             fonts.draw(f'! {err}', left.x + 24, left.y + 224, 13, C_RED)
-        import net_client as _nc
-        fonts.draw(f'Relay: {_nc.relay_url()}  (config: '
-                   f'{_nc.relay_config_path()})', left.x + 24,
+        fonts.draw(f'Relay: {relay_url_cached()}  (config: '
+                   f'{relay_config_path()})', left.x + 24,
                    left.y + left.height - 40, 11, gui_kit.MUTED)
 
     def _u_mp_host_lobby(self, _dt):
@@ -985,19 +1025,27 @@ class MenuSystem:
         if mp is None:
             self.state = 'main'
             return
+        if self._ck_esc.pressed(rl.KEY_ESCAPE):
+            game._mp_reset()
+            self.state = 'main'
+            return
         for ev in mp.poll_lobby():
             if ev[0] == 'error':
                 msg = ev[1] or 'could not join that room'
                 self._mp_join_error = msg
-                self._clear_game_mp()
-                self._mp_pending_role = None
-                self._mp_room_code = ''
+                game._mp_reset()   # disconnect + clear, not just null (P1-1)
                 self._mp_code_input = _TextInput(4)
                 self.state = 'mp_join_code'
                 return
+        if mp.join_timed_out():
+            self._mp_join_error = 'could not reach the relay'
+            game._mp_reset()
+            self._mp_code_input = _TextInput(4)
+            self.state = 'mp_join_code'
+            return
         if mp.started and game is not None:
             game._mp_guest_enter()
-            self.state = 'characters'   # menu stands down
+            self.state = 'mp_game'   # menu stands down
 
     def _d_mp_guest_wait(self, cw: int, ch: int):
         self._draw_menu_background(cw, ch)
@@ -1007,10 +1055,9 @@ class MenuSystem:
                    left.x + 24, left.y + 62, 14, gui_kit.MUTED)
         if _btn(rl.Rectangle(left.x + 24, left.y + 120, 120, 40),
                 'Cancel', 18, wood=True):
-            mp = self._game_mp()
-            if mp is not None:
-                mp.net.disconnect()
-            self._clear_game_mp()
+            game = getattr(self, 'game', None)
+            if game is not None:
+                game._mp_reset()
             self.state = 'main'
 
     def _u_mp_lobby(self, _dt):
@@ -1021,15 +1068,25 @@ class MenuSystem:
         if mp is None:
             self.state = 'main'
             return
+        if self._ck_esc.pressed(rl.KEY_ESCAPE):
+            # the draw promised "Esc: cancel" and nothing handled it
+            # (audit P1-12); it leaves through the ONE reset path
+            game._mp_reset()
+            self.state = 'main'
+            return
         for ev in mp.poll_lobby():
             if ev[0] == 'peer_joined' and _audio_ref:
                 _audio_ref.ui_hover()
             elif ev[0] == 'error':
                 self._mp_join_error = ev[1] or 'relay connection failed'
-                mp.net.disconnect()
-                self._clear_game_mp()
+                game._mp_reset()
                 self.state = 'main'
                 return
+        if mp.join_timed_out():
+            self._mp_join_error = 'could not reach the relay'
+            game._mp_reset()
+            self.state = 'main'
+            return
         # no Enter launch (owner ruling): only the Launch button starts
         # the party, drawn by _d_mp_lobby
 
@@ -1061,7 +1118,8 @@ class MenuSystem:
                        left.x + 24, left.y + 182, 13,
                        rl.Color(140, 220, 140, 255))
         if _btn(rl.Rectangle(left.x + 24, left.y + left.height - 96,
-                             160, 42), 'Enter Hub', 18, wood=True):
+                             160, 42), 'Enter Hub', 18, wood=True,
+                disabled=not mp.lobby_ready):
             import mp_debug
             mp_debug.log('button', 'launch', role=mp.role)
             mp.begin_game()
@@ -1071,15 +1129,13 @@ class MenuSystem:
                 game._start_mp_hub()
         if _btn(rl.Rectangle(left.x + 196, left.y + left.height - 96,
                              120, 42), 'Cancel', 18, wood=True):
-            mp.net.disconnect()
-            self._clear_game_mp()
+            game._mp_reset()
             self.state = 'main'
-        fonts.draw('Click Start when your friends have joined -',
+        fonts.draw('Click Enter Hub when your friends have joined -',
                    left.x + 24, left.y + left.height - 42, 12, gui_kit.MUTED)
         fonts.draw('both players begin at the hub.',
                    left.x + 24, left.y + left.height - 28, 12, gui_kit.MUTED)
-        import net_client as _nc
-        fonts.draw(f'Relay: {_nc.relay_url()}', left.x + 24,
+        fonts.draw(f'Relay: {relay_url_cached()}', left.x + 24,
                    left.y + left.height - 62, 11, gui_kit.MUTED)
         fonts.draw('Esc: cancel', left.x + 24, left.y + left.height - 30,
                    12, gui_kit.MUTED)
@@ -1151,6 +1207,17 @@ class MenuSystem:
                 bk = self.char_mgr.load_error_backup
                 fonts.draw(bk, int(left.x + 10), int(left.y + 22), 11,
                            gui_kit.MUTED)
+
+        # MP context (audit P1-21): the player must be able to tell that
+        # Play will join a room rather than start a solo run.
+        mp_role = self._mp_pending_role or getattr(
+            getattr(self, 'game', None), '_mp_launch_context', None)
+        if mp_role:
+            tag = ('Multiplayer (host): pick a character to host with'
+                   if mp_role == 'host' else
+                   'Multiplayer: pick a character to join with')
+            fonts.draw(tag, int(left.x + 10), int(left.y + 62), 14,
+                       gui_kit.GOLD)
 
         # Blueprint §49: a migration that touched the save (e.g. the
         # leveling-rework affix compensation) is announced, not silent.
@@ -2045,6 +2112,16 @@ class MenuSystem:
         """Return to hub if opened from hub, otherwise pop to _prev screen."""
         if self._prev == '_hub':
             self._signal = 'return_to_hub'
+        elif (self._mp_pending_role
+              or getattr(getattr(self, 'game', None),
+                         '_mp_launch_context', None)):
+            # back out of a half-started MP flow: the sticky launch
+            # context and the joined room used to survive and HIJACK the
+            # next solo Play into a lobby screen (audit P0-16)
+            game = getattr(self, 'game', None)
+            if game is not None:
+                game._mp_reset()
+            self.state = 'mp_menu'
         else:
             self.state = self._prev
 
@@ -2111,7 +2188,7 @@ class MenuSystem:
                 self._prev = 'paused'
                 self.state = 'settings'
             elif action == 'save_hub':
-                self._signal = 'return_to_hub'
+                self._signal = 'save_exit_anima'
             elif action == 'quit_menu':
                 self._signal = 'main_menu'
 
@@ -2158,7 +2235,7 @@ class MenuSystem:
                     self._prev = 'paused'
                     self.state = 'settings'
                 elif _ == 'save_hub':
-                    self._signal = 'return_to_hub'
+                    self._signal = 'save_exit_anima'
                 elif _ == 'quit_menu':
                     self._signal = 'main_menu'
 
@@ -2170,5 +2247,14 @@ class MenuSystem:
                 _text_shadow(label, ix, iy, item_size, rl.WHITE)
                 icons.draw(icon_name, ix - 28, iy + 2, 22, white=True)
 
+        # Party context while a session is live (audit P1-21): the room
+        # code used to exist only on the lobby screen.
+        mp = getattr(getattr(self, 'game', None), 'mp', None)
+        if mp is not None:
+            code = mp.lobby_code or '....'
+            tag = (f'Party code: {code}   PING {mp.ping_ms:.0f}ms'
+                   if mp.role == 'host' else f'PING {mp.ping_ms:.0f}ms')
+            fonts.draw(tag, _cx(tag, 14, cw), panel_y + panel_h - 44, 14,
+                       gui_kit.GOLD)
         hint = 'ESC to resume'
         fonts.draw(hint, _cx(hint, 15, cw), panel_y + panel_h - 22, 15, C_DIM)

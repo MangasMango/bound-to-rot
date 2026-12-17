@@ -395,15 +395,32 @@ def _anima_damage_mult(level: int) -> float:
     return max(0.5, level / 2.0)
 
 
+def _nearest_player(z, players):
+    """The player an enemy swings at: the NEAREST one in range - not
+    hardcoded players[0]. Before this, multiplayer enemies only ever
+    attacked the host, so guests were untouchable (audit P0-4)."""
+    best, best_d, best_i = None, None, 0
+    for i, p in enumerate(players):
+        d = math.hypot(p['x'] - z['x'], p['y'] - z['y'])
+        if best_d is None or d < best_d:
+            best, best_d, best_i = p, d, i
+    return best, best_d, best_i
+
+
 def update_zombies(dt, zombies, players, map_data,
-                   light_center=None, light_radius=0.0):
+                   light_center=None, light_radius=0.0,
+                   damage_by_player=None):
     """
     players: list of dicts with 'x', 'y'.  players[0] is local.
     Returns a dict of typed damage to apply to the local player:
       {'physical': float, 'rot': float}
-    """
+
+    `damage_by_player`, when given a list, receives one dmg_type dict PER
+    player index - the multiplayer host routes index >0 to the matching
+    guest avatar (audit P0-4/P1-8)."""
     global _rot_spread_timer
-    incoming_damage = {}  # keyed by dmg_type, accumulated per frame
+    incoming_by_player = [{} for _ in players]  # per-player dmg_type totals
+    incoming_damage = incoming_by_player[0]     # local player's view (return)
 
     # ── Rot spread tick ───────────────────────────────────────────────
     _rot_spread_timer += dt
@@ -485,13 +502,16 @@ def update_zombies(dt, zombies, players, map_data,
                 z['attack_cd'] = z.get('attack_cd', 0.0) - dt
                 if z['attack_cd'] <= 0:
                     z['attack_cd'] = SLIME_ATTACK_CD_S
-                    p = players[0]
-                    if math.hypot(p['x'] - z['x'], p['y'] - z['y']) <= _crowd_reach(z, body_grid):
+                    p, _pd, pidx = _nearest_player(z, players)
+                    if p is not None and _pd <= _crowd_reach(z, body_grid):
                         if evaluate_hit(p, z.get('accuracy', 80)):
                             lvl = z.get('level', 1)
-                            incoming_damage[enemy_dmg_type] = (
-                                incoming_damage.get(enemy_dmg_type, 0.0) + SLIME_DAMAGE * _anima_damage_mult(lvl))
-                if math.hypot(players[0]['x'] - z['x'], players[0]['y'] - z['y']) > _crowd_reach(z, body_grid):
+                            bucket = incoming_by_player[pidx]
+                            bucket[enemy_dmg_type] = (
+                                bucket.get(enemy_dmg_type, 0.0)
+                                + SLIME_DAMAGE * _anima_damage_mult(lvl))
+                p0 = _nearest_player(z, players)[0]
+                if p0 is None or math.hypot(p0['x'] - z['x'], p0['y'] - z['y']) > _crowd_reach(z, body_grid):
                     z['state'] = 'chase'
                     z['attack_anim_timer'] = 0.0
             else:
@@ -499,14 +519,16 @@ def update_zombies(dt, zombies, players, map_data,
                 z['frame'] = min(ATTACK_FRAMES - 1, int(z['attack_anim_timer'] * ATTACK_FPS))
                 hit_register_time = (ATTACK_FRAMES / ATTACK_FPS) * 0.75
                 if z.get('hit_pending') and z['attack_anim_timer'] >= hit_register_time:
-                    p = players[0]
-                    hit_dist = math.hypot(p['x'] - z['x'], p['y'] - z['y'])
+                    p, hit_dist, pidx = _nearest_player(z, players)
                     # the reach is re-read at impact: a packed body's swing
                     # connects from the crowd-reach distance (issue #91)
-                    if hit_dist <= _crowd_reach(z, body_grid) and evaluate_hit(p, z.get('accuracy', 100)):
+                    if (p is not None and hit_dist <= _crowd_reach(z, body_grid)
+                            and evaluate_hit(p, z.get('accuracy', 100))):
                         lvl = z.get('level', 1)
-                        incoming_damage[enemy_dmg_type] = (
-                            incoming_damage.get(enemy_dmg_type, 0.0) + MELEE_DAMAGE * _anima_damage_mult(lvl))
+                        bucket = incoming_by_player[pidx]
+                        bucket[enemy_dmg_type] = (
+                            bucket.get(enemy_dmg_type, 0.0)
+                            + MELEE_DAMAGE * _anima_damage_mult(lvl))
                     z['hit_pending'] = False
                 if z['attack_anim_timer'] * ATTACK_FPS >= ATTACK_FRAMES:
                     z['state'] = 'chase'
@@ -571,9 +593,10 @@ def update_zombies(dt, zombies, players, map_data,
 
             # Packed bodies (jostling with neighbours inside the crowd) get
             # the wider crowd reach - the second ring of a huge horde must
-            # connect too (issue #91).
-            reach = _crowd_reach(z, body_grid) if target is players[0] else MELEE_RANGE
-            if target is players[0] and nearest_dist < reach:
+            # connect too (issue #91). Every party member triggers attacks,
+            # not just the host (audit P1-8).
+            reach = _crowd_reach(z, body_grid)
+            if target is not None and nearest_dist < reach:
                 z['attack_cd'] = z.get('attack_cd', 0.0) - dt
                 if z['attack_cd'] <= 0:
                     z['attack_cd'] = ZOMBIE_ATTACK_CD_S
@@ -618,6 +641,8 @@ def update_zombies(dt, zombies, players, map_data,
     _resolve_body_push(alive_zombies, body_grid, dt,
                        compress_centers=tuple((p['x'], p['y']) for p in players))
 
+    if damage_by_player is not None:
+        damage_by_player[:] = incoming_by_player
     return incoming_damage
 
 
